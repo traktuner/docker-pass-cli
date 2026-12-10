@@ -30,3 +30,34 @@
   even without dependency upgrades. Apply only the reviewed commit-keyed patch
   with exact before/after hashes; never regenerate dependencies in the shipping
   build (`Dockerfile`, `upstream-lock-patches`, `scripts/apply-upstream-lock-patch.sh`).
+- CONSTRAINT: Keep the generic upstream normalization in
+  `scripts/apply-upstream-lock-patch.sh`. Upstream Pass `Cargo.toml` (2.5.0 to
+  2.8.1) lists `pass-uniffi-bindgen` in `default-members` but the directory
+  is gone, so `cargo build --locked` fails with "listed in default-members but
+  is not a member". The script drops missing default members, lets cargo prune
+  the lockfile, and fails if either diff ADDS a line (a version bump). Never
+  relax that guard. No image was published after 2.4.2-2 until this was fixed.
+  Renovate failures were this, not dependency bumps (`Dockerfile`,
+  `.github/workflows/container.yml`).
+  The generic step now also narrows the Pass 2.4.2 bullet above: it runs the
+  unlocked `cargo metadata` only after `cargo metadata --locked` fails, and
+  only behind the deletion-only guard (`git diff --numstat` must report zero
+  added lines for Cargo.toml and Cargo.lock; any changed line counts as
+  added). Never relax that guard, the strict `default-members` parser, or the
+  removed-line check; `scripts/test-apply-upstream-lock-patch.sh` covers them.
+- CONSTRAINT: Test lockfile pruning with a non-path package. Cargo accepts a
+  lockfile with stale path-only `[[package]]` entries under `--locked`, so a
+  path-only fixture never exercises the pruning path. The regression test
+  replaces crates.io with a local directory source for that reason
+  (`scripts/test-apply-upstream-lock-patch.sh`).
+- CONSTRAINT: A merge, push or tag made with `GITHUB_TOKEN` starts no other
+  workflow (only `workflow_dispatch` and `repository_dispatch` do), and a PR
+  opened with it gets no `pull_request` checks. The `Upstream release` flow
+  therefore dispatches `container.yml` on the PR branch for the gates, and on
+  main with `release=true` after its own merge. Never replace these
+  dispatches with a push or tag (`.github/workflows/upstream-release.yml`).
+- CONSTRAINT: Never create a release tag before the image exists. Only the
+  `release` job of `container.yml` creates the tag, after publish and
+  attestation. A published `<version>` image is never rebuilt: a re-run reuses
+  it only when its revision label equals the commit, else it fails
+  (`.github/workflows/container.yml`, `scripts/release-notes.sh`).

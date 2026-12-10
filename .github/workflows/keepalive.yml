@@ -1,0 +1,82 @@
+name: Keepalive
+
+# GitHub disables scheduled workflows of a public repository after 60 days
+# without repository activity. This workflow keeps every workflow enabled and
+# fails loudly when the release automation has not run for too long.
+#
+# 1. Enable every workflow through the documented "Enable a workflow" API.
+#    The call is idempotent and creates no commit. A workflow that GitHub
+#    already disabled for inactivity is switched on again here.
+# 2. Check that the daily "Upstream release" workflow ran recently. A failed
+#    run of this job notifies the repository owner, which a disabled workflow
+#    could never do.
+#
+# upstream-release.yml also enables this workflow, so each one revives the
+# other. Whether the enable call resets GitHub's 60-day counter is not
+# documented by GitHub. Real activity (merged dependency and Proton Pass
+# updates) remains the primary protection.
+
+on:
+  schedule:
+    - cron: "41 3 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: keepalive
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      MAX_RELEASE_CHECK_AGE_DAYS: "3"
+    steps:
+      - name: Enable every workflow
+        run: |
+          set -euo pipefail
+          workflows="$(gh api --paginate "repos/${REPO}/actions/workflows" \
+            --jq '.workflows[] | [.id, .state, .path] | @tsv')"
+          test -n "$workflows"
+          {
+            echo "| Workflow | State before |"
+            echo "|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          while IFS="$(printf '\t')" read -r id state path; do
+            echo "${path}: ${state}"
+            echo "| \`${path}\` | ${state} |" >> "$GITHUB_STEP_SUMMARY"
+            case "$state" in
+              disabled_manually)
+                echo "::warning::${path} was disabled manually; leaving it disabled"
+                ;;
+              *)
+                gh api --method PUT "repos/${REPO}/actions/workflows/${id}/enable"
+                ;;
+            esac
+          done <<EOF
+          ${workflows}
+          EOF
+
+      - name: Check that the release automation still runs
+        run: |
+          set -euo pipefail
+          last="$(gh api --method GET "repos/${REPO}/actions/workflows/upstream-release.yml/runs" \
+            -f status=completed -f per_page=20 \
+            --jq '[.workflow_runs[] | select(.event == "schedule" and .conclusion == "success")][0].created_at // ""')"
+          if [ -z "$last" ]; then
+            echo "::error::No successful scheduled run of upstream-release.yml found"
+            exit 1
+          fi
+          age_days="$(( ( $(date -u +%s) - $(date -u -d "$last" +%s) ) / 86400 ))"
+          echo "Last successful scheduled run: ${last} (${age_days} days ago)"
+          echo "Last successful scheduled upstream-release run: ${last} (${age_days} days ago)" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$age_days" -gt "$MAX_RELEASE_CHECK_AGE_DAYS" ]; then
+            echo "::error::upstream-release.yml has not succeeded on schedule for ${age_days} days"
+            exit 1
+          fi

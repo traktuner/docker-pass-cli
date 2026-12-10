@@ -7,7 +7,8 @@ without receiving the Proton Pass token or session.
 
 The image contains two binaries:
 
-- upstream `pass-cli`, built unchanged from a pinned commit;
+- upstream `pass-cli`, built from a pinned commit with unchanged Rust source
+  (see [Build](#build) for the workspace normalization);
 - `proton-pass-broker`, a small Rust HTTP server listening on a Unix socket.
 
 The SSH agent in `pass-cli` only implements the SSH agent protocol. This broker
@@ -22,7 +23,8 @@ ghcr.io/traktuner/docker-pass-cli:<pass-cli-version>-<broker-revision>
 The image version follows Proton Pass CLI:
 
 - `<version>-1`: first broker release for a Pass CLI version;
-- `<version>-N`: broker-only revision while Pass CLI remains unchanged;
+- `<version>-N`: later broker, dependency or build revision while Pass CLI
+  remains unchanged;
 - `<version>`: moving alias for the newest broker revision on that Pass CLI;
 - `latest`: newest supported Pass CLI and broker combination.
 
@@ -229,16 +231,75 @@ docker build -t ghcr.io/traktuner/docker-pass-cli:dev .
 ```
 
 The build compiles the configured Proton Pass CLI release from its exact
-release-tag commit. Pass 2.4.2 carries unused SDK entries in its committed
-lockfile that Cargo refuses with `--locked`. A reviewed patch removes only
-those entries and unused feature edges. The patch is keyed to the immutable
-upstream commit. SHA-256 checks require the exact lockfile before and after
-normalization. Every retained package keeps its version, source and checksum;
-the build still uses `--locked`. Other upstream commits use their committed
-lockfiles unchanged.
+release-tag commit with `cargo build --locked`. The Rust source is not
+changed. Upstream sometimes ships a workspace that Cargo refuses with
+`--locked`: Pass 2.5.0 to 2.8.1 list the removed `pass-uniffi-bindgen` in
+`default-members`, and Pass 2.4.2 keeps removed SDK members in its lockfile.
+`scripts/apply-upstream-lock-patch.sh` therefore normalizes the workspace
+before the build:
 
-A scheduled GitHub
-Actions workflow checks daily for a newer stable release and publishes the
-corresponding `<version>-1`, `<version>`, and `latest` image tags only after the
-normal tests, runtime verification, vulnerability scan, SBOM, and provenance
-steps pass.
+- It removes `default-members` entries whose directory upstream no longer
+  ships from `Cargo.toml`, and their orphaned packages and feature edges
+  from `Cargo.lock`.
+- It never adds or changes a dependency version, source or checksum. Any
+  added or changed line in either file fails the build.
+- It rejects every `default-members` layout that it does not parse, and it
+  requires that the result passes `cargo metadata --locked`.
+
+A reviewed commit-keyed patch in `upstream-lock-patches/<commit>` takes
+precedence over the generic step and checks exact SHA-256 hashes before and
+after. Only Pass 2.4.2 has one.
+
+## Releasing
+
+Every release is a GitHub Release whose tag equals the broker version in
+`Cargo.toml`. The `Container` workflow creates the tag and the release only
+after the image was built, tested, scanned, pushed and attested. Its `guard`
+job checks the version and classifies the run:
+
+- It requires the broker version `<upstream>-<N>`, and `<upstream>` equal to
+  `PROTON_PASS_VERSION` in the `Dockerfile`. A pushed tag must equal the
+  broker version.
+- `release`: a tag push, or a main push whose broker version has no tag yet.
+  It publishes `<version>`, and moves `<upstream>` and `latest` only when no
+  higher version tag exists.
+- `edge`: a main push whose broker version is already tagged. Build and test
+  only.
+- `preview`: pull requests and manual runs. Build and test only.
+
+A re-run of a release reuses the image that is already published from the
+same commit. It fails if that version was published from another commit.
+
+Release paths:
+
+1. **New Proton Pass CLI release (automatic).** The daily `Upstream release`
+   workflow prepares `<upstream>-1` on branch `deps/proton-pass-<version>`,
+   runs the `Container` gates on it and opens a pull request. Green gates:
+   the workflow merges the PR and starts the release on main. A red gate
+   leaves a draft PR and a failed run.
+2. **Dependency or broker patch release.** Run the `Upstream release`
+   workflow manually with `patch_release` checked. It raises
+   `<upstream>-N` to `<upstream>-(N+1)` and follows the same PR flow.
+   Renovate PRs only change dependencies; they do not release. A broker
+   change merged by hand with a raised version releases on its main push.
+3. **Manual tag.** Push tag `<broker version>` on the commit to release. The
+   same checks apply. Prefer paths 1 and 2, so the tag never exists before
+   the image.
+
+The old flow pushed each tag before its build. The builds for `2.4.2-1` and
+`2.5.0-1` to `2.8.1-1` failed, so these tags have no image. Tags before this
+flow have no GitHub Release. Keep all of them; never move or reuse a tag.
+The first release after them needs a new broker version (for example
+`2.8.1-2`).
+
+### Staying alive
+
+GitHub disables scheduled workflows of a public repository after 60 days
+without repository activity. The weekly `Keepalive` workflow enables every
+workflow again through the API and fails when `Upstream release` has not run
+successfully on schedule for more than three days. `Upstream release` enables
+`Keepalive` on each run, so each one revives the other. GitHub does not
+document whether an enable call resets the 60-day counter. Merged Renovate and
+Proton Pass update PRs are the real activity; Renovate also opens a monthly
+lock file maintenance PR. If both workflows are ever disabled, enable them in
+the Actions tab (or `gh workflow enable keepalive.yml`).

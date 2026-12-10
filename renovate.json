@@ -1,10 +1,18 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["config:recommended"],
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": ["before 5am on the first day of the month"]
+  },
   "packageRules": [
     {
       "matchManagers": ["cargo"],
-      "groupName": "Rust dependencies"
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "Rust dependencies",
+      "prBodyNotes": [
+        "Merging this PR does not release an image. To ship it, run the `Upstream release` workflow with `patch_release` checked (README: Releasing)."
+      ]
     }
   ]
 }

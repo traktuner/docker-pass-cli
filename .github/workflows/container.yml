@@ -1,5 +1,13 @@
 name: Container
 
+# Run kinds (decided by the guard job, see README "Releasing"):
+#   release  push of tag <broker version>, or a main push (or a main dispatch
+#            with release=true) whose broker version has no tag yet, or whose
+#            tag already points at this commit (re-run).
+#            Build, test, publish, attest, then create the GitHub Release.
+#            The release job creates the tag; it never exists before the image.
+#   edge     other main pushes: build and test only.
+#   preview  pull requests and other manual runs: build and test only.
 on:
   push:
     branches: [main]
@@ -7,14 +15,120 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      release:
+        description: "On main only: release this commit if its broker version has no tag yet"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+
+# Main runs are serialized so two merges can never release one version twice.
+concurrency:
+  group: container-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   IMAGE_NAME: ghcr.io/traktuner/docker-pass-cli
 
 jobs:
+  guard:
+    runs-on: ubuntu-latest
+    outputs:
+      kind: ${{ steps.classify.outputs.kind }}
+      version: ${{ steps.classify.outputs.version }}
+      upstream_version: ${{ steps.classify.outputs.upstream_version }}
+      upstream_commit: ${{ steps.classify.outputs.upstream_commit }}
+      latest: ${{ steps.classify.outputs.latest }}
+      upstream_latest: ${{ steps.classify.outputs.upstream_latest }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Validate versions and classify the run
+        id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_INPUT: ${{ inputs.release }}
+        run: |
+          set -euo pipefail
+          version="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          upstream_version="$(sed -n 's/^ARG PROTON_PASS_VERSION=//p' Dockerfile)"
+          upstream_commit="$(sed -n 's/^ARG PROTON_PASS_COMMIT=//p' Dockerfile)"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[1-9][0-9]*$ ]]; then
+            echo "::error::Broker version '$version' in Cargo.toml is not <upstream>-<N>"
+            exit 1
+          fi
+          if [[ "${version%-*}" != "$upstream_version" ]]; then
+            echo "::error::Broker version $version does not match Proton Pass CLI $upstream_version in Dockerfile"
+            exit 1
+          fi
+          if [[ ! "$upstream_commit" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::PROTON_PASS_COMMIT in Dockerfile is not a 40-character commit"
+            exit 1
+          fi
+
+          # Commit of a remote tag (annotated tags are peeled), empty if absent.
+          git ls-remote --tags origin > "$RUNNER_TEMP/tags"
+          tag_commit() {
+            awk -v plain="refs/tags/$1" -v peeled="refs/tags/$1^{}" '
+              $2 == plain { p = $1 } $2 == peeled { d = $1 }
+              END { print (d != "" ? d : p) }' "$RUNNER_TEMP/tags"
+          }
+          tagged="$(tag_commit "$version")"
+
+          case "$GITHUB_REF" in
+            refs/tags/*)
+              if [[ "$GITHUB_REF_NAME" != "$version" ]]; then
+                echo "::error::Tag $GITHUB_REF_NAME does not match broker version $version in Cargo.toml"
+                exit 1
+              fi
+              kind=release
+              ;;
+            refs/heads/main)
+              if [[ "$EVENT_NAME" == push ||
+                    ( "$EVENT_NAME" == workflow_dispatch && "$RELEASE_INPUT" == true ) ]]; then
+                if [[ -z "$tagged" || "$tagged" == "$GITHUB_SHA" ]]; then
+                  kind=release
+                else
+                  kind=edge
+                  echo "::notice::Broker version $version is already tagged at $tagged. Build and test only; bump the broker version to release (README: Releasing)."
+                fi
+              else
+                kind=preview
+              fi
+              ;;
+            *)
+              if [[ "$RELEASE_INPUT" == true ]]; then
+                echo "::error::release=true is only valid on main"
+                exit 1
+              fi
+              kind=preview
+              ;;
+          esac
+
+          # Moving image tags never go backwards: `latest` only for the
+          # highest broker version, `<upstream>` only for the highest revision
+          # of that upstream version. Tags without an image count too.
+          versions="$(awk '{ sub(/^refs\/tags\//, "", $2); sub(/\^\{\}$/, "", $2); print $2 }' \
+            "$RUNNER_TEMP/tags" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$' || true)"
+          newest="$(printf '%s\n%s\n' "$versions" "$version" | grep . | sort -V | tail -1)"
+          newest_upstream="$(printf '%s\n%s\n' "$versions" "$version" |
+            awk -v p="${upstream_version}-" 'index($0, p) == 1' | sort -V | tail -1)"
+          latest=false
+          upstream_latest=false
+          [[ "$newest" == "$version" ]] && latest=true
+          [[ "$newest_upstream" == "$version" ]] && upstream_latest=true
+
+          {
+            echo "kind=$kind"
+            echo "version=$version"
+            echo "upstream_version=$upstream_version"
+            echo "upstream_commit=$upstream_commit"
+            echo "latest=$latest"
+            echo "upstream_latest=$upstream_latest"
+          } >> "$GITHUB_OUTPUT"
+          echo "**$kind** run for broker $version (Proton Pass CLI $upstream_version); latest=$latest, upstream_latest=$upstream_latest" >> "$GITHUB_STEP_SUMMARY"
+
   test:
     runs-on: ubuntu-latest
     steps:
@@ -30,10 +144,12 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all
+      - name: Test the upstream workspace normalization
+        run: sh scripts/test-apply-upstream-lock-patch.sh
 
   image-test:
     runs-on: ubuntu-latest
-    needs: test
+    needs: [guard, test]
     permissions:
       contents: read
       security-events: write
@@ -89,40 +205,85 @@ jobs:
           sarif_file: trivy-results.sarif
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/')
+    if: needs.guard.outputs.kind == 'release'
     runs-on: ubuntu-latest
-    needs: image-test
+    needs: [guard, image-test]
     permissions:
       contents: read
       packages: write
       id-token: write
       attestations: write
+    concurrency:
+      group: publish-${{ needs.guard.outputs.version }}
+      cancel-in-progress: false
+    outputs:
+      digest: ${{ steps.result.outputs.digest }}
+      reused: ${{ steps.existing.outputs.exists }}
     steps:
       - uses: actions/checkout@v7
-      - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - id: release
-        name: Validate release tag
+      - name: Validate the release
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
         run: |
+          set -euo pipefail
           broker_version="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
           upstream_version="$(sed -n 's/^ARG PROTON_PASS_VERSION=//p' Dockerfile)"
-          test "${GITHUB_REF_NAME}" = "${broker_version}"
+          test "${broker_version}" = "${VERSION}"
           test "${broker_version%-*}" = "${upstream_version}"
-          echo "upstream_version=${upstream_version}" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            test "${GITHUB_REF_NAME}" = "${broker_version}"
+          fi
+          # Re-check now: another run may have tagged this version meanwhile.
+          tagged="$(git ls-remote --tags origin "refs/tags/$VERSION" "refs/tags/$VERSION^{}" |
+            awk '$2 ~ /\^\{\}$/ { d = $1 } { p = $1 } END { print (d != "" ? d : p) }')"
+          if [[ -n "$tagged" && "$tagged" != "$GITHUB_SHA" ]]; then
+            echo "::error::Tag $VERSION already points at $tagged, not $GITHUB_SHA"
+            exit 1
+          fi
+      - name: Check for an image published by an earlier attempt
+        id: existing
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: |
+          set -euo pipefail
+          ref="${IMAGE_NAME}:${VERSION}"
+          if docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' \
+              > "$RUNNER_TEMP/manifest.json" 2> "$RUNNER_TEMP/inspect.err"; then
+            digest="$(jq -r '.digest' "$RUNNER_TEMP/manifest.json")"
+            revision="$(docker buildx imagetools inspect "$ref" --format '{{json .Image}}' | jq -r '
+              (if has("config") then . else .["linux/amd64"] end)
+              | .config.Labels["org.opencontainers.image.revision"] // empty')"
+            if [[ "$revision" != "$GITHUB_SHA" ]]; then
+              echo "::error::$ref already exists from revision '${revision}', not $GITHUB_SHA. Never republish a version; bump the broker version."
+              exit 1
+            fi
+            echo "::notice::$ref already exists from this commit ($digest); reusing it"
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          elif grep -qiE 'not found|manifest unknown' "$RUNNER_TEMP/inspect.err"; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          else
+            cat "$RUNNER_TEMP/inspect.err" >&2
+            exit 1
+          fi
       - id: meta
+        if: steps.existing.outputs.exists != 'true'
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.IMAGE_NAME }}
+          flavor: latest=false
           tags: |
-            type=raw,value=${{ github.ref_name }}
-            type=raw,value=${{ steps.release.outputs.upstream_version }}
-            type=raw,value=latest
+            type=raw,value=${{ needs.guard.outputs.version }}
+            type=raw,value=${{ needs.guard.outputs.upstream_version }},enable=${{ needs.guard.outputs.upstream_latest == 'true' }}
+            type=raw,value=latest,enable=${{ needs.guard.outputs.latest == 'true' }}
       - id: build
+        if: steps.existing.outputs.exists != 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -134,9 +295,41 @@ jobs:
           cache-to: type=gha,scope=container-build,mode=max
           provenance: mode=max
           sbom: true
+      - name: Select the published digest
+        id: result
+        env:
+          EXISTING_DIGEST: ${{ steps.existing.outputs.digest }}
+          BUILT_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          digest="${BUILT_DIGEST:-$EXISTING_DIGEST}"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: Attest image
         uses: actions/attest-build-provenance@v4
         with:
           subject-name: ${{ env.IMAGE_NAME }}
-          subject-digest: ${{ steps.build.outputs.digest }}
+          subject-digest: ${{ steps.result.outputs.digest }}
           push-to-registry: true
+
+  release:
+    if: needs.guard.outputs.kind == 'release'
+    runs-on: ubuntu-latest
+    needs: [guard, publish]
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ needs.guard.outputs.version }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Create or update the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.guard.outputs.version }}
+          UPSTREAM_VERSION: ${{ needs.guard.outputs.upstream_version }}
+          UPSTREAM_COMMIT: ${{ needs.guard.outputs.upstream_commit }}
+          LATEST: ${{ needs.guard.outputs.latest }}
+          DIGEST: ${{ needs.publish.outputs.digest }}
+        run: scripts/release-notes.sh
