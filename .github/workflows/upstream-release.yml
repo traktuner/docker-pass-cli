@@ -1,57 +1,253 @@
 name: Upstream release
 
+# Daily: when Proton publishes a new stable Pass CLI release, prepare
+# <upstream>-1 on branch deps/proton-pass-<broker version> and open a PR.
+# Manual (patch_release=true): prepare <upstream>-(N+1) the same way, for a
+# release that ships only broker, dependency or build changes.
+#
+# Pull requests opened with GITHUB_TOKEN do not start pull_request workflows.
+# This job therefore dispatches the Container workflow on the branch, so its
+# checks run on the PR head commit, and waits for the result.
+#   green: squash-merge the PR, then dispatch Container on main with
+#          release=true (a GITHUB_TOKEN merge does not start push workflows).
+#          The guard releases the new broker version after build and tests.
+#   red:   leave a draft PR with the gate table and fail this run.
+# This workflow never pushes to main and never creates a tag.
 on:
   schedule:
     - cron: "23 5 * * *"
   workflow_dispatch:
+    inputs:
+      patch_release:
+        description: "Dependency patch release: raise <upstream>-N to <upstream>-(N+1) instead of checking upstream"
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
-  actions: write
+  contents: read
+
+concurrency:
+  group: upstream-release
+  cancel-in-progress: false
 
 jobs:
-  sync:
+  update:
     runs-on: ubuntu-latest
+    timeout-minutes: 240
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - name: Check latest stable Proton Pass CLI release
-        id: upstream
+      # GitHub disables scheduled workflows after 60 days without repository
+      # activity. Re-enable the keepalive workflow on every run; it enables
+      # this one in turn (README: Releasing). Idempotent, creates no commit.
+      - name: Keep the keepalive workflow enabled
         env:
           GH_TOKEN: ${{ github.token }}
+        run: gh workflow enable keepalive.yml
+      - name: Prepare the version bump
+        id: bump
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PATCH_RELEASE: ${{ inputs.patch_release }}
         run: |
-          output="$(scripts/sync-proton-pass-release.sh)"
+          set -euo pipefail
+          if [[ "$PATCH_RELEASE" == true ]]; then
+            output="$(scripts/sync-proton-pass-release.sh --bump-revision)"
+          else
+            output="$(scripts/sync-proton-pass-release.sh)"
+          fi
           printf '%s\n' "$output"
           printf '%s\n' "$output" >> "$GITHUB_OUTPUT"
-      - name: Commit upstream update
-        if: steps.upstream.outputs.changed == 'true'
-        env:
-          RELEASE_TAG: ${{ steps.upstream.outputs.broker_version }}
-        run: |
-          git diff --check
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Dockerfile Cargo.toml Cargo.lock
-          git commit -m "chore: update Proton Pass CLI to ${RELEASE_TAG%-1}"
-          git push origin HEAD:main
-      - name: Ensure release tag
-        id: release
-        env:
-          RELEASE_TAG: ${{ steps.upstream.outputs.broker_version }}
-        run: |
-          if git ls-remote --exit-code --tags origin "refs/tags/$RELEASE_TAG" >/dev/null 2>&1; then
-            created=false
-          else
-            git tag -a "$RELEASE_TAG" -m "docker-pass-cli $RELEASE_TAG"
-            git push origin "$RELEASE_TAG"
-            created=true
-          fi
-          echo "created=$created" >> "$GITHUB_OUTPUT"
-      - name: Start release pipeline
-        if: steps.upstream.outputs.changed == 'true' || steps.release.outputs.created == 'true'
+
+      - name: Detect an existing branch, pull request or tag
+        id: detect
+        if: steps.bump.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.upstream.outputs.broker_version }}
+          BROKER_VERSION: ${{ steps.bump.outputs.broker_version }}
         run: |
-          gh workflow run container.yml --ref "$RELEASE_TAG"
+          set -euo pipefail
+          branch="deps/proton-pass-${BROKER_VERSION}"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          if [[ -n "$(git ls-remote --tags origin "refs/tags/$BROKER_VERSION")" ]]; then
+            echo "::error::Tag $BROKER_VERSION already exists. Fix the broker version on main by hand (README: Releasing)."
+            exit 1
+          fi
+          status=0
+          git ls-remote --exit-code --heads origin "refs/heads/$branch" > /dev/null || status=$?
+          case "$status" in
+            2)
+              echo "update=true" >> "$GITHUB_OUTPUT"
+              ;;
+            0)
+              # Done before: fine only if that run also opened the PR. A branch
+              # without a PR is an update that waits unseen, so fail every day.
+              prs="$(gh pr list --head "$branch" --state all --json number --jq '.[].number')"
+              if [[ -n "$prs" ]]; then
+                echo "::notice::Branch $branch already has pull request(s): $prs"
+                echo "update=false" >> "$GITHUB_OUTPUT"
+              else
+                echo "::error::Broker $BROKER_VERSION is prepared on branch $branch but has no pull request. Open it: https://github.com/${GITHUB_REPOSITORY}/compare/main...$branch"
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::git ls-remote failed with status $status"
+              exit 1
+              ;;
+          esac
+
+      - name: Commit and push the branch
+        id: branch
+        if: steps.detect.outputs.update == 'true'
+        env:
+          BRANCH: ${{ steps.detect.outputs.branch }}
+          KIND: ${{ steps.bump.outputs.kind }}
+          VERSION: ${{ steps.bump.outputs.version }}
+          BROKER_VERSION: ${{ steps.bump.outputs.broker_version }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git add Dockerfile Cargo.toml Cargo.lock
+          git diff --cached --check
+          if [[ "$KIND" == patch ]]; then
+            title="chore: release broker ${BROKER_VERSION} for Proton Pass CLI ${VERSION}"
+          else
+            title="chore: update Proton Pass CLI to ${VERSION}"
+          fi
+          git commit -m "$title"
+          git push origin "$BRANCH"
+          echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "title=$title" >> "$GITHUB_OUTPUT"
+
+      - name: Run the Container workflow on the branch head
+        id: gates
+        if: steps.detect.outputs.update == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.detect.outputs.branch }}
+          HEAD_SHA: ${{ steps.branch.outputs.head }}
+        run: |
+          set -euo pipefail
+          dispatch="$(gh workflow run container.yml --ref "$BRANCH" 2>&1)"
+          printf '%s\n' "$dispatch"
+          run_id="$(grep -oE '/actions/runs/[0-9]+' <<<"$dispatch" | head -1 | cut -d/ -f4 || true)"
+          # Older gh versions do not print the run URL: find the run by commit.
+          for _ in $(seq 1 30); do
+            [[ -n "$run_id" ]] && break
+            sleep 10
+            run_id="$(gh run list --workflow container.yml --branch "$BRANCH" \
+              --event workflow_dispatch --limit 20 --json databaseId,headSha \
+              --jq "map(select(.headSha == \"$HEAD_SHA\")) | .[0].databaseId // empty")"
+          done
+          if [[ -z "$run_id" ]]; then
+            echo "::error::Could not find the Container run for $BRANCH at $HEAD_SHA"
+            exit 1
+          fi
+          gh run watch "$run_id" --interval 30 > /dev/null || true
+          gh run view "$run_id" --json conclusion,url,headSha,jobs > "$RUNNER_TEMP/run.json"
+          test "$(jq -r '.headSha' "$RUNNER_TEMP/run.json")" = "$HEAD_SHA"
+          conclusion="$(jq -r '.conclusion' "$RUNNER_TEMP/run.json")"
+          {
+            echo "| Gate (Container run on \`${HEAD_SHA:0:12}\`) | Result |"
+            echo "| --- | --- |"
+            jq -r '.jobs[] | "| \(.name) | \(if .conclusion == "success" then "✅" elif .conclusion == "skipped" then "⏭️ skipped" else "❌ \(.conclusion)" end) |"' \
+              "$RUNNER_TEMP/run.json"
+            echo
+            echo "Run: $(jq -r '.url' "$RUNNER_TEMP/run.json") (conclusion: \`$conclusion\`)"
+          } > "$RUNNER_TEMP/gates.md"
+          cat "$RUNNER_TEMP/gates.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "conclusion=$conclusion" >> "$GITHUB_OUTPUT"
+
+      - name: Open the pull request
+        id: pr
+        if: steps.detect.outputs.update == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.detect.outputs.branch }}
+          TITLE: ${{ steps.branch.outputs.title }}
+          KIND: ${{ steps.bump.outputs.kind }}
+          VERSION: ${{ steps.bump.outputs.version }}
+          COMMIT: ${{ steps.bump.outputs.commit }}
+          BROKER_VERSION: ${{ steps.bump.outputs.broker_version }}
+          PREVIOUS: ${{ steps.bump.outputs.previous_broker_version }}
+          CONCLUSION: ${{ steps.gates.outputs.conclusion }}
+        run: |
+          set -euo pipefail
+          {
+            if [[ "$KIND" == patch ]]; then
+              echo "Dependency patch release: broker \`$PREVIOUS\` → \`$BROKER_VERSION\`. Proton Pass CLI stays at $VERSION."
+            else
+              echo "Proton Pass CLI $VERSION (commit \`$COMMIT\`): broker \`$PREVIOUS\` → \`$BROKER_VERSION\`."
+              echo
+              echo "Upstream: https://github.com/protonpass/pass-cli/releases/tag/$VERSION"
+            fi
+            echo
+            cat "$RUNNER_TEMP/gates.md"
+            echo
+            if [[ "$CONCLUSION" == success ]]; then
+              echo "All gates passed. This workflow merges the PR and starts the release of \`$BROKER_VERSION\` on main."
+            else
+              echo "A gate failed, so this PR stays a draft and nothing is released."
+              echo "Fix the branch, re-run the Container workflow on it, then mark the PR ready and merge."
+              echo "A merge to main releases \`$BROKER_VERSION\` after the build and tests pass again."
+            fi
+            echo
+            echo "The checks come from a workflow_dispatch run of Container on the branch,"
+            echo "because pull requests opened by GITHUB_TOKEN do not start pull_request workflows."
+          } > "$RUNNER_TEMP/body.md"
+          draft=()
+          [[ "$CONCLUSION" == success ]] || draft=(--draft)
+          if ! url="$(gh pr create "${draft[@]}" --base main --head "$BRANCH" \
+              --title "$TITLE" --body-file "$RUNNER_TEMP/body.md")"; then
+            echo "::error::Could not open the PR. Open it by hand: https://github.com/${GITHUB_REPOSITORY}/compare/main...$BRANCH"
+            exit 1
+          fi
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "PR: $url" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail on a red gate
+        if: steps.detect.outputs.update == 'true' && steps.gates.outputs.conclusion != 'success'
+        env:
+          URL: ${{ steps.pr.outputs.url }}
+        run: |
+          echo "::error::Gates failed; draft PR left for review: $URL"
+          exit 1
+
+      - name: Merge the green PR and start the release
+        if: steps.detect.outputs.update == 'true' && steps.gates.outputs.conclusion == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          URL: ${{ steps.pr.outputs.url }}
+          HEAD_SHA: ${{ steps.branch.outputs.head }}
+          BROKER_VERSION: ${{ steps.bump.outputs.broker_version }}
+        run: |
+          set -euo pipefail
+          # main has no branch protection, so --auto merges at once when the PR
+          # is mergeable; otherwise GitHub merges it when it becomes mergeable.
+          # Wait until GitHub has computed mergeability, so gh can choose.
+          merge_state=UNKNOWN
+          for _ in $(seq 1 24); do
+            merge_state="$(gh pr view "$URL" --json mergeStateStatus --jq '.mergeStateStatus')"
+            [[ "$merge_state" != UNKNOWN ]] && break
+            sleep 5
+          done
+          echo "mergeStateStatus=$merge_state"
+          gh pr merge "$URL" --auto --squash --match-head-commit "$HEAD_SHA"
+          state=""
+          for _ in $(seq 1 40); do
+            state="$(gh pr view "$URL" --json state --jq '.state')"
+            [[ "$state" == MERGED ]] && break
+            sleep 15
+          done
+          if [[ "$state" != MERGED ]]; then
+            echo "::error::$URL is not merged yet (state $state). After the merge, run the Container workflow on main with release=true."
+            exit 1
+          fi
+          gh workflow run container.yml --ref main -f release=true
+          echo "Merged $URL; Container dispatched on main to release $BROKER_VERSION" >> "$GITHUB_STEP_SUMMARY"
