@@ -49,6 +49,12 @@ case "$1" in
     test -f "$state"
     ;;
   login)
+    if [ -f "{root}/login-fails" ]; then
+      printf 'attempt start\n' >> "$log"
+      sleep 1
+      printf 'attempt failed\n' >> "$log"
+      exit 1
+    fi
     printf 'login\n' >> "$log"
     : > "$state"
     ;;
@@ -582,4 +588,95 @@ fn sigterm_lets_an_in_flight_request_finish() {
     let reply = request.join().unwrap().expect("reply before shutdown");
     assert_eq!(reply.status, 200, "{}", reply.body);
     assert_eq!(reply.body, r#"{"value":"edge-secret"}"#);
+}
+
+#[test]
+fn client_disconnect_does_not_cancel_session_recovery_or_its_backoff() {
+    let mut fixture = Fixture::new();
+    let mut command = fixture.command();
+    command.env("PROTON_PASS_LOGIN_BACKOFF_SECONDS", "300");
+    fixture.start(command);
+
+    // The session is lost and every login takes 1 s, then fails.
+    fs::write(fixture.root.join("login-fails"), "").unwrap();
+    fs::remove_file(fixture.root.join("state")).unwrap();
+
+    // Each client gives up long before the login ends, like an ESO timeout.
+    for _ in 0..3 {
+        let mut stream = UnixStream::connect(fixture.socket()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let request = format!(
+            "POST /v1/resolve HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{REQUEST}",
+            REQUEST.len()
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut buffer = [0u8; 256];
+        assert!(
+            stream.read(&mut buffer).is_err(),
+            "reply before the login ended"
+        );
+    }
+    fixture.wait_until(|| fixture.log().contains("attempt failed"));
+    sleep(Duration::from_millis(1500));
+
+    // The first recovery runs to its end and starts the backoff; the other
+    // requests do not start another login.
+    let log = fixture.log();
+    assert_eq!(count(&log, "attempt start"), 1, "{log}");
+    assert_eq!(count(&log, "attempt failed"), 1, "{log}");
+}
+
+#[test]
+fn second_signal_ends_the_drain_at_once() {
+    let mut fixture = Fixture::new();
+    let mut command = fixture.command();
+    command.env("PROTON_PASS_LOGOUT_ON_SHUTDOWN", "true");
+    fixture.start(command);
+    fs::write(fixture.root.join("slow"), "").unwrap();
+
+    let socket = fixture.socket();
+    let request = std::thread::spawn(move || {
+        let stream = UnixStream::connect(socket).unwrap();
+        exchange(stream, "POST", "/v1/resolve", &[], REQUEST)
+    });
+    // Let the lookup start; the fake pass-cli sleeps 1 s before it answers.
+    sleep(Duration::from_millis(200));
+
+    let child = fixture.child.take().unwrap();
+    let pid = child.id().to_string();
+    let started = Instant::now();
+    for _ in 0..2 {
+        assert!(
+            Command::new("kill")
+                .args(["-TERM", &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+        sleep(Duration::from_millis(50));
+    }
+    fixture.child = Some(child);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = fixture.child.as_mut().unwrap().try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "broker ignored the second signal"
+        );
+        sleep(Duration::from_millis(10));
+    };
+    fixture.child = None;
+    assert!(status.success(), "{status:?}");
+    // The in-flight lookup needs 1 s; the second signal ends the wait earlier.
+    assert!(
+        started.elapsed() < Duration::from_millis(900),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(count(&fixture.log(), "logout"), 0, "logout must be skipped");
+    let _ = request.join();
 }

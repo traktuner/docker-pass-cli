@@ -34,7 +34,8 @@ broker:
   listenHost: "0.0.0.0"
   commandTimeoutSeconds: 60
   sessionCheckSeconds: 300
-  # First delay after a failed login; doubles up to the maximum (20% jitter).
+  # First delay after a failed login; doubles up to the maximum and is
+  # shortened by up to 20% jitter. Both values: at most 86400.
   loginBackoffSeconds: 5
   loginBackoffMaxSeconds: 300
   # Log out of the pod's own Proton session on termination. Other pods keep
@@ -105,11 +106,15 @@ preStopSleepSeconds: 5
 terminationGracePeriodSeconds: 45
 
 replicaSpread:
-  # Hard spread across nodes. With one node all replicas still schedule.
-  nodeSpread: DoNotSchedule
+  # Spread across nodes. `ScheduleAnyway` keeps a replacement pod schedulable
+  # during a drain or a node failure. `DoNotSchedule` leaves it Pending while
+  # the node count equals the replica count.
+  nodeSpread: ScheduleAnyway
   # Soft spread across zones.
   zoneSpread: ScheduleAnyway
-  # preferred | required | none
+  # preferred | required | none. `required` allows at most one replica per
+  # node; rolling updates then replace one pod at a time (maxSurge 0), since
+  # a surge pod would find no free node.
   podAntiAffinity: preferred
 
 # Replaces the generated spread constraints when not empty.
@@ -143,6 +148,9 @@ networkPolicy:
           cidr: 0.0.0.0/0
       - ipBlock:
           cidr: ::/0
+    # Cluster DNS. Adjust for NodeLocal DNSCache (for example an ipBlock for
+    # 169.254.20.10/32) or OpenShift (namespace openshift-dns, port 5353 via
+    # `extra`); a blocked resolver makes every login fail.
     dnsTo:
       - namespaceSelector:
           matchLabels:

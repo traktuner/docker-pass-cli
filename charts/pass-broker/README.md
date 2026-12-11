@@ -19,8 +19,15 @@ authenticated HTTP endpoint.
 - On termination the pod leaves the Service (`preStop` sleep), finishes open
   requests for up to 15 s, and logs out of its own Proton session for up to
   15 s. Other pods keep their sessions.
-- A failed login backs off exponentially (5 s doubling to 300 s, 20% jitter),
-  so many replicas do not retry together.
+- A failed login backs off exponentially (5 s doubling to 300 s, shortened
+  by up to 20% jitter), so many replicas do not retry together. A client that
+  gives up does not cancel a running login.
+- Replicas spread across nodes with a soft topology constraint and a
+  preferred pod anti-affinity. Set `replicaSpread.podAntiAffinity: required`
+  for at most one replica per node; rollouts then replace one pod at a time.
+- The PodDisruptionBudget lets drains evict unready pods
+  (`unhealthyPodEvictionPolicy: AlwaysAllow`), so an expired token does not
+  block node maintenance.
 
 ## Requirements
 
@@ -39,7 +46,7 @@ kubectl create namespace pass-broker
 kubectl -n pass-broker create secret generic pass-broker-agent-token \
   --from-file=token=./agent-token
 # One or two lines; each token has at least 32 characters.
-openssl rand -hex 32 > ./client-token
+printf '%s' "$(openssl rand -hex 32)" > ./client-token
 kubectl -n pass-broker create secret generic pass-broker-auth \
   --from-file=token=./client-token
 
@@ -77,7 +84,7 @@ spec:
       timeout: 30s
       headers:
         Content-Type: application/json
-        Authorization: 'Bearer {{ index .auth "token" }}'
+        Authorization: 'Bearer {{ index .auth "token" | trim }}'
       body: '{"reference":{{ .remoteRef.key | toJson }},"reason":{{ printf "%s %s" "External Secrets Operator sync for namespace" .remoteRef.namespace | toJson }}}'
       result:
         jsonPath: $.value
@@ -106,7 +113,9 @@ spec:
         key: proton://docker-secrets/karakeep/NEXTAUTH_SECRET
 ```
 
-ESO fills the body template without URL encoding, so `proton://` references
+The `trim` in the header removes a trailing newline from the Secret value;
+without it Go's HTTP client refuses to send the request. ESO fills the body
+template without URL encoding, so `proton://` references
 pass unchanged. `toJson` keeps the body valid JSON for every key. Use
 `conditions` to limit the namespaces that may use the store: every allowed
 namespace can read every item that the agent token can read.
@@ -126,6 +135,12 @@ namespace can read every item that the agent token can read.
   file for each request.
 
 ## Known risks
+
+- Readiness checks the Proton session through the Unix socket. It does not
+  check the TCP listener: a pod with all 64 TCP connection slots in use stays
+  Ready while it rejects new connections.
+- The NetworkPolicy allows DNS only to `kube-dns` pods in `kube-system`.
+  Adjust `networkPolicy.egress.dnsTo` for NodeLocal DNSCache or OpenShift.
 
 These limits of Proton agent sessions are not verified:
 

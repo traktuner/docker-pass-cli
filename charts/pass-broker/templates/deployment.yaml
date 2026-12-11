@@ -6,6 +6,9 @@
 {{- fail "Set auth.existingSecret to the Secret that holds the broker bearer token(s); the network listener never runs without authentication." }}
 {{- end }}
 {{- /* The broker drains requests for up to 15 s, then logs out for up to 15 s. */}}
+{{- if gt (int .Values.broker.loginBackoffSeconds) (int .Values.broker.loginBackoffMaxSeconds) }}
+{{- fail "broker.loginBackoffSeconds must not exceed broker.loginBackoffMaxSeconds." }}
+{{- end }}
 {{- if lt (int .Values.terminationGracePeriodSeconds) (add (int .Values.preStopSleepSeconds) 31) }}
 {{- fail "terminationGracePeriodSeconds must be at least preStopSleepSeconds + 31." }}
 {{- end }}
@@ -23,8 +26,15 @@ spec:
   strategy:
     type: RollingUpdate
     rollingUpdate:
+      {{- if and (not .Values.affinity) (eq .Values.replicaSpread.podAntiAffinity "required") }}
+      # One pod per node: a surge pod would find no free node.
+      maxUnavailable: 1
+      maxSurge: 0
+      {{- else }}
+      # One new login at a time; old pods serve until the new pod is Ready.
       maxUnavailable: 0
       maxSurge: 1
+      {{- end }}
   template:
     metadata:
       {{- with .Values.podAnnotations }}
@@ -59,6 +69,8 @@ spec:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
           whenUnsatisfiable: {{ .Values.replicaSpread.nodeSpread }}
+          # A cordoned node is not a spread domain.
+          nodeTaintsPolicy: Honor
           labelSelector:
             matchLabels:
               {{- include "pass-broker.selectorLabels" . | nindent 14 }}
@@ -67,6 +79,7 @@ spec:
         - maxSkew: 1
           topologyKey: topology.kubernetes.io/zone
           whenUnsatisfiable: {{ .Values.replicaSpread.zoneSpread }}
+          nodeTaintsPolicy: Honor
           labelSelector:
             matchLabels:
               {{- include "pass-broker.selectorLabels" . | nindent 14 }}

@@ -58,8 +58,8 @@
         "listenHost": { "type": "string", "minLength": 1 },
         "commandTimeoutSeconds": { "type": "integer", "minimum": 1 },
         "sessionCheckSeconds": { "type": "integer", "minimum": 1 },
-        "loginBackoffSeconds": { "type": "integer", "minimum": 0 },
-        "loginBackoffMaxSeconds": { "type": "integer", "minimum": 0 },
+        "loginBackoffSeconds": { "type": "integer", "minimum": 0, "maximum": 86400 },
+        "loginBackoffMaxSeconds": { "type": "integer", "minimum": 0, "maximum": 86400 },
         "logoutOnShutdown": { "type": "boolean" },
         "extraEnv": { "type": "array" }
       }

@@ -60,7 +60,7 @@ The broker stops on `SIGTERM` or `SIGINT`. It finishes open requests for up to
 15 seconds. With `PROTON_PASS_LOGOUT_ON_SHUTDOWN=true` it then logs out of its
 session. A login backoff delays the next login after a failed session
 recovery: the delay doubles from `PROTON_PASS_LOGIN_BACKOFF_SECONDS` up to the
-maximum, with up to 20% jitter.
+maximum and is shortened by up to 20% jitter.
 
 ## API
 

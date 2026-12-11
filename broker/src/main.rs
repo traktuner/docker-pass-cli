@@ -271,9 +271,9 @@ impl AuthManager {
         *self.lock_backoff() = LoginBackoff::default();
     }
 
-    /// Exponential backoff with up to 20% jitter, so that replicas which fail
-    /// together do not retry together. The maximum is a hard cap. An initial
-    /// delay of zero disables the backoff.
+    /// Exponential backoff, shortened by up to 20% jitter, so that replicas
+    /// which fail together do not retry together, also at the maximum. The
+    /// maximum is a hard cap. An initial delay of zero disables the backoff.
     fn record_recovery_failure(&self) {
         if self.config.login_backoff_initial.is_zero() {
             return;
@@ -289,8 +289,7 @@ impl AuthManager {
         let jitter_permille = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| u64::from(elapsed.subsec_nanos()) % 200);
-        let delay = (base + base.mul_f64(jitter_permille as f64 / 1000.0))
-            .min(self.config.login_backoff_max);
+        let delay = base - base.mul_f64(jitter_permille as f64 / 1000.0);
         backoff.retry_at = Some(Instant::now() + delay);
     }
 
@@ -736,15 +735,22 @@ async fn serve(config: Config) -> Result<()> {
     drop(listener);
     drop(tcp);
     let _ = fs::remove_file(&config.socket);
-    if timeout(SHUTDOWN_DRAIN_TIMEOUT, graceful.shutdown())
-        .await
-        .is_err()
-    {
-        warn!("Open broker connections did not finish before the shutdown deadline");
-    }
-
-    if config.logout_on_shutdown {
-        manager.logout().await;
+    let finish = async {
+        if timeout(SHUTDOWN_DRAIN_TIMEOUT, graceful.shutdown())
+            .await
+            .is_err()
+        {
+            warn!("Open broker connections did not finish before the shutdown deadline");
+        }
+        if config.logout_on_shutdown {
+            manager.logout().await;
+        }
+    };
+    // A second signal ends the drain and the logout at once.
+    tokio::select! {
+        () = finish => {}
+        _ = terminate.recv() => warn!("Second shutdown signal; exiting without drain or logout"),
+        _ = interrupt.recv() => warn!("Second shutdown signal; exiting without drain or logout"),
     }
     Ok(())
 }
@@ -860,7 +866,7 @@ async fn handle_request(
         }
         (&Method::POST, "/v1/resolve") => match read_limited_body(request.into_body()).await {
             Ok(body) => match serde_json::from_slice::<ResolveRequest>(&body) {
-                Ok(payload) => match manager.resolve(&payload.reference, &payload.reason).await {
+                Ok(payload) => match resolve_detached(manager, payload).await {
                     Ok(value) => match serde_json::to_value(ResolveResponse { value: &value }) {
                         Ok(json) => json_response(StatusCode::OK, json),
                         Err(_) => internal_error(),
@@ -899,6 +905,16 @@ async fn handle_request(
     };
 
     Ok(response)
+}
+
+/// Run the lookup on its own task. hyper drops the request future when the
+/// client disconnects; a lookup that started a session recovery must still
+/// finish it, so that a failed login reaches the backoff instead of being
+/// killed and retried by the next request.
+async fn resolve_detached(manager: Arc<AuthManager>, payload: ResolveRequest) -> Result<String> {
+    tokio::spawn(async move { manager.resolve(&payload.reference, &payload.reason).await })
+        .await
+        .context("Secret lookup task failed")?
 }
 
 async fn read_limited_body(mut body: Incoming) -> std::result::Result<Vec<u8>, StatusCode> {
@@ -1533,10 +1549,10 @@ mod tests {
             manager.record_recovery_failure();
             remaining.push(manager.login_backoff_remaining().unwrap().0);
         }
-        // Each delay is the base plus at most 20% jitter, never above the cap.
-        for (delay, base) in remaining.iter().zip([10, 20, 40, 40, 40]) {
-            assert!(*delay <= Duration::from_secs(40));
-            assert!(*delay > Duration::from_secs(base) - Duration::from_secs(1));
+        // Each delay is the base shortened by less than 20%, also at the cap.
+        for (delay, base) in remaining.iter().zip([10u64, 20, 40, 40, 40]) {
+            assert!(*delay <= Duration::from_secs(base));
+            assert!(*delay > Duration::from_secs(base * 8 / 10) - Duration::from_secs(1));
         }
 
         manager.record_recovery_success();

@@ -46,6 +46,9 @@ for expected in \
   'kind: PodDisruptionBudget' \
   'kind: NetworkPolicy' \
   'topologyKey: kubernetes.io/hostname' \
+  'nodeTaintsPolicy: Honor' \
+  'unhealthyPodEvictionPolicy: AlwaysAllow' \
+  'maxSurge: 1' \
   'command: ["/usr/local/bin/proton-pass-broker", "healthcheck", "--live"]' \
   'command: ["/usr/local/bin/proton-pass-broker", "healthcheck"]'; do
   grep -qF -- "$expected" "$default" || fail "default rendering lacks: $expected"
@@ -56,6 +59,11 @@ grep -qF 'value: "[::]:9443"' "$work/custom-values.yaml" \
   || fail "IPv6 listen address must use brackets"
 grep -qF 'kind: ClusterSecretStore' "$work/custom-values.yaml" \
   || fail "custom rendering lacks the ClusterSecretStore"
+# --from-file keeps a trailing newline; Go's HTTP client rejects it in a header.
+grep -qF 'index .auth \"bearer-token\" | trim' "$work/custom-values.yaml" \
+  || fail "ESO Authorization header must trim the token"
+grep -qF 'maxSurge: 0' "$work/custom-values.yaml" \
+  || fail "required anti-affinity must roll out without a surge pod"
 
 # Renderings that must fail with a specific message.
 must_fail() {
@@ -82,6 +90,10 @@ must_fail "unknown value" "additional properties 'unknownKey' not allowed" \
 must_fail "malformed digest" "/image/digest" "$@" --set image.digest=sha256:abc
 must_fail "probe timeout below the client timeout" "/probes/readiness/timeoutSeconds" \
   "$@" --set probes.readiness.timeoutSeconds=5
+must_fail "backoff above the broker limit" "/broker/loginBackoffMaxSeconds" \
+  "$@" --set broker.loginBackoffMaxSeconds=86401
+must_fail "backoff start above its maximum" "loginBackoffSeconds must not exceed" \
+  "$@" --set broker.loginBackoffSeconds=600
 
 if [ "$failures" -ne 0 ]; then
   echo "$failures chart check(s) failed" >&2
