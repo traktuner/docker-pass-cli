@@ -61,3 +61,15 @@
   attestation. A published `<version>` image is never rebuilt: a re-run reuses
   it only when its revision label equals the commit, else it fails
   (`.github/workflows/container.yml`, `scripts/release-notes.sh`).
+- CONSTRAINT: Keep `PROTON_PASS_ALLOW_GROUP_READABLE_SECRETS=true` in the
+  Helm chart and never relax the default `0o077` check for it. Kubernetes
+  Secret volumes with `fsGroup` mount files as `0440` even with
+  `defaultMode: 0400`, and without `fsGroup` UID 1001 cannot read the
+  root-owned file. The opt-in admits only group read; group write, group
+  execute and other access stay rejected (`broker/src/main.rs`
+  `check_private_file`, `charts/pass-broker/templates/deployment.yaml`).
+- CONSTRAINT: Label every Secret that an ESO webhook store references with
+  `external-secrets.io/type: webhook`. ESO v1.3.2 hard-codes
+  `EnforceLabels = true` in the webhook provider, so an unlabelled bearer-token
+  Secret fails every sync before any request reaches the broker
+  (`providers/v1/webhook/webhook.go` in ESO, `charts/pass-broker/README.md`).

@@ -44,13 +44,34 @@ package manager.
 | `PROTON_PASS_CLI` | `/usr/local/bin/pass-cli` |
 | `PROTON_PASS_COMMAND_TIMEOUT_SECONDS` | `60` |
 | `PROTON_PASS_SESSION_CHECK_SECONDS` | `300` |
+| `PROTON_PASS_LISTEN_ADDR` | unset (no TCP listener) |
+| `PROTON_PASS_AUTH_TOKEN_FILE` | unset |
+| `PROTON_PASS_ALLOW_GROUP_READABLE_SECRETS` | `false` |
+| `PROTON_PASS_LOGOUT_ON_SHUTDOWN` | `false` |
+| `PROTON_PASS_LOGIN_BACKOFF_SECONDS` | `0` (no backoff) |
+| `PROTON_PASS_LOGIN_BACKOFF_MAX_SECONDS` | `300` |
 
 The token file must contain only a scoped Proton Pass agent token and must not
 be accessible by group or others (`0400` or `0600`).
+`PROTON_PASS_ALLOW_GROUP_READABLE_SECRETS=true` also accepts group read
+(`0440`), as Kubernetes Secret volumes with `fsGroup` use it.
+
+The broker stops on `SIGTERM` or `SIGINT`. It finishes open requests for up to
+15 seconds. With `PROTON_PASS_LOGOUT_ON_SHUTDOWN=true` it then logs out of its
+session. A login backoff delays the next login after a failed session
+recovery: the delay doubles from `PROTON_PASS_LOGIN_BACKOFF_SECONDS` up to the
+maximum, with up to 20% jitter.
 
 ## API
 
-The broker only listens on its Unix socket.
+By default the broker listens only on its Unix socket. The same API is
+available on TCP when you set both `PROTON_PASS_LISTEN_ADDR` (for example
+`0.0.0.0:8080`) and `PROTON_PASS_AUTH_TOKEN_FILE`. Every TCP request then
+needs `Authorization: Bearer <token>`. The file holds one or more tokens, one
+per line, each at least 32 characters. The broker refuses to start the TCP
+listener without a usable file, and denies every TCP request when the file
+becomes unusable later. It reads the file for each request, so a rotation
+needs no restart.
 
 ```http
 POST /v1/resolve
@@ -92,6 +113,9 @@ The built-in Docker healthcheck client is:
 ```bash
 proton-pass-broker healthcheck
 ```
+
+`proton-pass-broker healthcheck --live` checks only that the broker answers
+(`GET /livez`), not the Proton session. Both use the Unix socket.
 
 ## Isolated native scope verification
 
@@ -176,6 +200,13 @@ services:
 
 No TCP port, Docker socket, token, or session directory should be shared with
 the consuming automation container. Share only `/run/proton-pass`.
+
+## Kubernetes
+
+The Helm chart in [`charts/pass-broker`](charts/pass-broker/README.md) runs
+several replicas across nodes. Each pod keeps its own in-memory session from
+the same agent token. External Secrets Operator reads secrets through the
+authenticated TCP endpoint with its webhook provider.
 
 ## Agent setup
 

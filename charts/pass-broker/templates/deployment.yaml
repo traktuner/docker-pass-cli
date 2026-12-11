@@ -1,0 +1,213 @@
+{{- $image := include "pass-broker.image" . -}}
+{{- if not .Values.agentToken.existingSecret }}
+{{- fail "Set agentToken.existingSecret to the Secret that holds the Proton Pass agent token." }}
+{{- end }}
+{{- if not .Values.auth.existingSecret }}
+{{- fail "Set auth.existingSecret to the Secret that holds the broker bearer token(s); the network listener never runs without authentication." }}
+{{- end }}
+{{- /* The broker drains requests for up to 15 s, then logs out for up to 15 s. */}}
+{{- if lt (int .Values.terminationGracePeriodSeconds) (add (int .Values.preStopSleepSeconds) 31) }}
+{{- fail "terminationGracePeriodSeconds must be at least preStopSleepSeconds + 31." }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "pass-broker.fullname" . }}
+  labels:
+    {{- include "pass-broker.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "pass-broker.selectorLabels" . | nindent 6 }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "pass-broker.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "pass-broker.serviceAccountName" . }}
+      # The broker never calls the Kubernetes API.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- if .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml .Values.topologySpreadConstraints | nindent 8 }}
+      {{- else }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: {{ .Values.replicaSpread.nodeSpread }}
+          labelSelector:
+            matchLabels:
+              {{- include "pass-broker.selectorLabels" . | nindent 14 }}
+          matchLabelKeys:
+            - pod-template-hash
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: {{ .Values.replicaSpread.zoneSpread }}
+          labelSelector:
+            matchLabels:
+              {{- include "pass-broker.selectorLabels" . | nindent 14 }}
+          matchLabelKeys:
+            - pod-template-hash
+      {{- end }}
+      {{- if .Values.affinity }}
+      affinity:
+        {{- toYaml .Values.affinity | nindent 8 }}
+      {{- else if eq .Values.replicaSpread.podAntiAffinity "required" }}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  {{- include "pass-broker.selectorLabels" . | nindent 18 }}
+      {{- else if eq .Values.replicaSpread.podAntiAffinity "preferred" }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "pass-broker.selectorLabels" . | nindent 20 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: broker
+          image: {{ $image | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["serve"]
+          ports:
+            - name: http
+              containerPort: {{ .Values.broker.port }}
+              protocol: TCP
+          env:
+            - name: PROTON_PASS_SESSION_DIR
+              value: /var/lib/proton-pass/session
+            - name: PROTON_PASS_KEY_PROVIDER
+              value: fs
+            - name: PROTON_PASS_TOKEN_FILE
+              value: /run/secrets/proton-pass-agent/token
+            - name: PROTON_PASS_SOCKET
+              value: /run/proton-pass/broker.sock
+            - name: PROTON_PASS_LISTEN_ADDR
+              value: {{ include "pass-broker.listenAddr" . | quote }}
+            - name: PROTON_PASS_AUTH_TOKEN_FILE
+              value: /run/secrets/proton-pass-broker-auth/token
+            - name: PROTON_PASS_ALLOW_GROUP_READABLE_SECRETS
+              value: "true"
+            - name: PROTON_PASS_LOGOUT_ON_SHUTDOWN
+              value: {{ .Values.broker.logoutOnShutdown | quote }}
+            - name: PROTON_PASS_COMMAND_TIMEOUT_SECONDS
+              value: {{ .Values.broker.commandTimeoutSeconds | quote }}
+            - name: PROTON_PASS_SESSION_CHECK_SECONDS
+              value: {{ .Values.broker.sessionCheckSeconds | quote }}
+            - name: PROTON_PASS_LOGIN_BACKOFF_SECONDS
+              value: {{ .Values.broker.loginBackoffSeconds | quote }}
+            - name: PROTON_PASS_LOGIN_BACKOFF_MAX_SECONDS
+              value: {{ .Values.broker.loginBackoffMaxSeconds | quote }}
+            {{- with .Values.broker.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          # Probes use the local Unix socket and need no bearer token.
+          startupProbe:
+            exec:
+              command: ["/usr/local/bin/proton-pass-broker", "healthcheck", "--live"]
+            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.startup.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
+          readinessProbe:
+            exec:
+              command: ["/usr/local/bin/proton-pass-broker", "healthcheck"]
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+          livenessProbe:
+            exec:
+              command: ["/usr/local/bin/proton-pass-broker", "healthcheck", "--live"]
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+          {{- if gt (int .Values.preStopSleepSeconds) 0 }}
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: {{ .Values.preStopSleepSeconds }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/proton-pass
+            - name: run
+              mountPath: /run/proton-pass
+            - name: tmp
+              mountPath: /tmp
+            - name: agent-token
+              mountPath: /run/secrets/proton-pass-agent
+              readOnly: true
+            - name: auth-token
+              mountPath: /run/secrets/proton-pass-broker-auth
+              readOnly: true
+      volumes:
+        # One Proton session per pod, in memory only. The broker creates the
+        # session subdirectory with mode 0700.
+        - name: state
+          emptyDir:
+            medium: Memory
+            sizeLimit: 32Mi
+        - name: run
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+        - name: agent-token
+          secret:
+            secretName: {{ .Values.agentToken.existingSecret }}
+            defaultMode: 0400
+            items:
+              - key: {{ .Values.agentToken.key }}
+                path: token
+        - name: auth-token
+          secret:
+            secretName: {{ .Values.auth.existingSecret }}
+            defaultMode: 0400
+            items:
+              - key: {{ .Values.auth.key }}
+                path: token

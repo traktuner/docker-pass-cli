@@ -146,6 +146,13 @@ jobs:
       - run: cargo test --all
       - name: Test the upstream workspace normalization
         run: sh scripts/test-apply-upstream-lock-patch.sh
+      - uses: azure/setup-helm@v5
+        with:
+          version: v4.3.3
+      - name: Lint, render and validate the Helm chart
+        run: |
+          go install github.com/yannh/kubeconform/cmd/kubeconform@v0.8.0
+          KUBECONFORM="$(go env GOPATH)/bin/kubeconform" sh scripts/test-helm-chart.sh
 
   image-test:
     runs-on: ubuntu-latest

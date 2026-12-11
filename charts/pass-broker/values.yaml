@@ -1,0 +1,170 @@
+# Each replica logs in with the same Proton Pass agent token and keeps its own
+# session in memory. Verified: 10 parallel sessions from one token.
+replicaCount: 2
+
+image:
+  repository: ghcr.io/traktuner/docker-pass-cli
+  # Required unless `digest` is set. The image must contain the broker TCP
+  # listener (first release after 2.8.1-2).
+  tag: ""
+  # Optional `sha256:...` digest. It takes precedence over `tag`.
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# Proton Pass agent token (`pst_...::...`). Create the Secret yourself; the
+# chart never stores it.
+agentToken:
+  existingSecret: ""
+  key: token
+
+# Bearer token(s) that clients must send to the broker. One token per line;
+# two lines allow a rotation without downtime. Each token needs at least 32
+# characters. The broker refuses to start without a usable file.
+auth:
+  existingSecret: ""
+  key: token
+
+broker:
+  port: 8080
+  # 0.0.0.0 for IPv4 clusters; use "::" for IPv6 or dual-stack.
+  listenHost: "0.0.0.0"
+  commandTimeoutSeconds: 60
+  sessionCheckSeconds: 300
+  # First delay after a failed login; doubles up to the maximum (20% jitter).
+  loginBackoffSeconds: 5
+  loginBackoffMaxSeconds: 300
+  # Log out of the pod's own Proton session on termination. Other pods keep
+  # their sessions.
+  logoutOnShutdown: true
+  extraEnv: []
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1001
+  runAsGroup: 1001
+  # Kubernetes makes Secret files group-readable (0440) for this group. The
+  # chart therefore sets PROTON_PASS_ALLOW_GROUP_READABLE_SECRETS=true.
+  fsGroup: 1001
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  privileged: false
+  capabilities:
+    drop: [ALL]
+
+resources:
+  requests:
+    cpu: 20m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    # The session and /tmp use memory-backed volumes; they count here.
+    memory: 256Mi
+
+service:
+  type: ClusterIP
+  port: 8080
+  annotations: {}
+
+# Liveness checks only that the process answers. Readiness also requires a
+# valid Proton Pass session.
+probes:
+  startup:
+    periodSeconds: 2
+    timeoutSeconds: 11
+    failureThreshold: 30
+  readiness:
+    periodSeconds: 10
+    timeoutSeconds: 11
+    failureThreshold: 3
+  liveness:
+    periodSeconds: 20
+    timeoutSeconds: 11
+    failureThreshold: 3
+
+# Seconds that the pod keeps serving after it leaves the Service endpoints.
+# Uses the native `sleep` lifecycle action (Kubernetes 1.30+). 0 disables it.
+preStopSleepSeconds: 5
+# Must exceed preStopSleepSeconds + 15 s request drain + 15 s logout.
+terminationGracePeriodSeconds: 45
+
+replicaSpread:
+  # Hard spread across nodes. With one node all replicas still schedule.
+  nodeSpread: DoNotSchedule
+  # Soft spread across zones.
+  zoneSpread: ScheduleAnyway
+  # preferred | required | none
+  podAntiAffinity: preferred
+
+# Replaces the generated spread constraints when not empty.
+topologySpreadConstraints: []
+# Replaces the generated pod anti-affinity when not empty.
+affinity: {}
+nodeSelector: {}
+tolerations: []
+priorityClassName: ""
+
+podDisruptionBudget:
+  enabled: true
+  maxUnavailable: 1
+
+networkPolicy:
+  enabled: true
+  # Clients that may connect to the broker port. The default admits External
+  # Secrets Operator pods in the `external-secrets` namespace.
+  ingressFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: external-secrets
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: external-secrets
+  egress:
+    enabled: true
+    # Proton API endpoints have no stable IP list; HTTPS goes to any address.
+    httpsTo:
+      - ipBlock:
+          cidr: 0.0.0.0/0
+      - ipBlock:
+          cidr: ::/0
+    dnsTo:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: kube-system
+        podSelector:
+          matchLabels:
+            k8s-app: kube-dns
+    extra: []
+
+# Optional External Secrets Operator store. It needs the ESO CRDs.
+externalSecrets:
+  clusterSecretStore:
+    enabled: false
+    name: proton-pass
+    # Secret with the client bearer token, in `namespace`. ESO requires the
+    # label `external-secrets.io/type: webhook` on it.
+    authSecret:
+      name: pass-broker-client
+      namespace: external-secrets
+      key: token
+    # Audit reason sent with every read; ESO adds the ExternalSecret namespace.
+    reasonPrefix: External Secrets Operator sync for namespace
+    timeout: 30s
+    # Namespaces that may use the store. Empty admits all namespaces.
+    conditions: []

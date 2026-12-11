@@ -3,14 +3,15 @@ mod scoped;
 use std::{
     collections::HashMap,
     env, fmt, fs,
+    net::SocketAddr,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        Arc,
+        Arc, Mutex as StdMutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -18,18 +19,23 @@ use bytes::Bytes;
 use clap::{Parser, Subcommand};
 use http_body_util::{BodyExt, Full};
 use hyper::{
-    Method, Request, Response, StatusCode,
+    HeaderMap, Method, Request, Response, StatusCode,
     body::{Frame, Incoming},
+    header::AUTHORIZATION,
     server::conn::http1,
 };
-use hyper_util::rt::TokioIo;
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    server::graceful::GracefulShutdown,
+};
 use serde::{Deserialize, Serialize};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{UnixListener, UnixStream},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpListener, UnixListener, UnixStream},
     process::Command,
-    sync::Mutex,
-    time::{interval, timeout},
+    signal::unix::{SignalKind, signal},
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore},
+    time::{interval, sleep, timeout},
 };
 use tracing::{error, info, warn};
 
@@ -42,6 +48,21 @@ const DEFAULT_SESSION_DIR: &str = "/var/lib/proton-pass/session";
 const DEFAULT_TOKEN_FILE: &str = "/run/secrets/proton_pass_agent_token";
 const DEFAULT_PASS_CLI: &str = "/usr/local/bin/pass-cli";
 const SESSION_PROBE_ARGUMENTS: &[&str] = &["info", "--output", "json"];
+/// A network bearer token must carry enough entropy to resist guessing.
+const MIN_AUTH_TOKEN_BYTES: usize = 32;
+const MAX_AUTH_TOKEN_BYTES: usize = 512;
+const MAX_AUTH_TOKENS: usize = 8;
+const MAX_TCP_CONNECTIONS: usize = 64;
+const TCP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Shutdown bounds. Kubernetes needs `terminationGracePeriodSeconds` above
+/// the preStop delay plus both values.
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_LOGOUT_WAIT: Duration = Duration::from_secs(15);
+/// Login backoff is off by default, so the Unix-socket behaviour of existing
+/// deployments is unchanged. The Helm chart enables it.
+const DEFAULT_LOGIN_BACKOFF_SECONDS: u64 = 0;
+const DEFAULT_LOGIN_BACKOFF_MAX_SECONDS: u64 = 300;
+const MAX_LOGIN_BACKOFF_SECONDS: u64 = 86_400;
 
 #[derive(Parser)]
 #[command(version, about = "Unix-socket broker for scoped Proton Pass lookups")]
@@ -53,7 +74,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum BrokerCommand {
     Serve,
-    Healthcheck,
+    Healthcheck {
+        /// Only check that the broker process answers (liveness). Without
+        /// this flag the check also requires a valid Proton Pass session.
+        #[arg(long)]
+        live: bool,
+    },
     /// Run only native scope verification commands with an internal deadline.
     Scoped {
         #[arg(long)]
@@ -71,11 +97,49 @@ struct Config {
     pass_cli: PathBuf,
     command_timeout: Duration,
     session_check_interval: Duration,
+    /// Optional TCP listener. `None` keeps the broker Unix-socket only.
+    listen_addr: Option<SocketAddr>,
+    /// Bearer token file. Required whenever `listen_addr` is set.
+    auth_token_file: Option<PathBuf>,
+    /// Accept secret files that are also readable by their group. Kubernetes
+    /// adds `0440` to Secret volumes when `fsGroup` is set.
+    allow_group_readable_secrets: bool,
+    /// Run `pass-cli logout --force` on SIGTERM/SIGINT.
+    logout_on_shutdown: bool,
+    login_backoff_initial: Duration,
+    login_backoff_max: Duration,
 }
 
 impl Config {
     fn from_env() -> Result<Self> {
+        let listen_addr = match env::var("PROTON_PASS_LISTEN_ADDR") {
+            Ok(value) if value.trim().is_empty() => None,
+            Ok(value) => Some(value.trim().parse::<SocketAddr>().context(
+                "PROTON_PASS_LISTEN_ADDR must be an IP address and port, for example 0.0.0.0:8080",
+            )?),
+            Err(env::VarError::NotPresent) => None,
+            Err(error) => return Err(error.into()),
+        };
+        let auth_token_file = env::var_os("PROTON_PASS_AUTH_TOKEN_FILE")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+
         Ok(Self {
+            listen_addr,
+            auth_token_file,
+            allow_group_readable_secrets: env_bool(
+                "PROTON_PASS_ALLOW_GROUP_READABLE_SECRETS",
+                false,
+            )?,
+            logout_on_shutdown: env_bool("PROTON_PASS_LOGOUT_ON_SHUTDOWN", false)?,
+            login_backoff_initial: env_backoff(
+                "PROTON_PASS_LOGIN_BACKOFF_SECONDS",
+                DEFAULT_LOGIN_BACKOFF_SECONDS,
+            )?,
+            login_backoff_max: env_backoff(
+                "PROTON_PASS_LOGIN_BACKOFF_MAX_SECONDS",
+                DEFAULT_LOGIN_BACKOFF_MAX_SECONDS,
+            )?,
             socket: env_path("PROTON_PASS_SOCKET", DEFAULT_SOCKET),
             session_dir: env_path("PROTON_PASS_SESSION_DIR", DEFAULT_SESSION_DIR),
             token_file: env_path("PROTON_PASS_TOKEN_FILE", DEFAULT_TOKEN_FILE),
@@ -108,10 +172,41 @@ fn env_u64(name: &str, default: u64) -> Result<u64> {
     }
 }
 
+/// Backoff settings are bounded, so a deadline never overflows `Instant`.
+fn env_backoff(name: &str, default: u64) -> Result<Duration> {
+    let seconds = env_u64(name, default)?;
+    if seconds > MAX_LOGIN_BACKOFF_SECONDS {
+        bail!("{name} must not exceed {MAX_LOGIN_BACKOFF_SECONDS}");
+    }
+    Ok(Duration::from_secs(seconds))
+}
+
+fn env_bool(name: &str, default: bool) -> Result<bool> {
+    match env::var(name) {
+        Ok(value) => match value.trim() {
+            "true" | "1" => Ok(true),
+            "false" | "0" => Ok(false),
+            _ => bail!("{name} must be true or false"),
+        },
+        Err(env::VarError::NotPresent) => Ok(default),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Tracks consecutive failed session recoveries. Many pods log in with one
+/// agent token, so a failing login must not be retried on every request or
+/// every probe.
+#[derive(Default)]
+struct LoginBackoff {
+    failures: u32,
+    retry_at: Option<Instant>,
+}
+
 struct AuthManager {
     config: Config,
     command_gate: Mutex<()>,
     healthy: AtomicBool,
+    login_backoff: StdMutex<LoginBackoff>,
 }
 
 #[derive(Debug)]
@@ -150,7 +245,53 @@ impl AuthManager {
             config,
             command_gate: Mutex::new(()),
             healthy: AtomicBool::new(false),
+            login_backoff: StdMutex::new(LoginBackoff::default()),
         }
+    }
+
+    fn lock_backoff(&self) -> std::sync::MutexGuard<'_, LoginBackoff> {
+        // The state is a plain counter; a poisoned lock stays usable.
+        self.login_backoff
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Remaining suppression time and failure count while a login backoff is
+    /// active.
+    fn login_backoff_remaining(&self) -> Option<(Duration, u32)> {
+        let backoff = self.lock_backoff();
+        let retry_at = backoff.retry_at?;
+        retry_at
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .map(|remaining| (remaining, backoff.failures))
+    }
+
+    fn record_recovery_success(&self) {
+        *self.lock_backoff() = LoginBackoff::default();
+    }
+
+    /// Exponential backoff with up to 20% jitter, so that replicas which fail
+    /// together do not retry together. The maximum is a hard cap. An initial
+    /// delay of zero disables the backoff.
+    fn record_recovery_failure(&self) {
+        if self.config.login_backoff_initial.is_zero() {
+            return;
+        }
+        let mut backoff = self.lock_backoff();
+        backoff.failures = backoff.failures.saturating_add(1);
+        let exponent = (backoff.failures - 1).min(16);
+        let base = self
+            .config
+            .login_backoff_initial
+            .saturating_mul(1u32 << exponent)
+            .min(self.config.login_backoff_max);
+        let jitter_permille = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| u64::from(elapsed.subsec_nanos()) % 200);
+        let delay = (base + base.mul_f64(jitter_permille as f64 / 1000.0))
+            .min(self.config.login_backoff_max);
+        backoff.retry_at = Some(Instant::now() + delay);
     }
 
     fn is_healthy(&self) -> bool {
@@ -168,6 +309,7 @@ impl AuthManager {
             .await
         {
             Ok(_) => {
+                self.record_recovery_success();
                 self.healthy.store(true, Ordering::Relaxed);
                 return Ok(());
             }
@@ -176,19 +318,37 @@ impl AuthManager {
 
         self.healthy.store(false, Ordering::Relaxed);
 
+        if let Some((remaining, failures)) = self.login_backoff_remaining() {
+            return Err(probe_error.context(format!(
+                "Proton Pass login is suppressed for {}s after {failures} consecutive failed recoveries; the next attempt follows automatically",
+                remaining.as_secs().max(1)
+            )));
+        }
+
+        match self.recover_session(&probe_error).await {
+            Ok(()) => {
+                self.record_recovery_success();
+                self.healthy.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(error) => {
+                self.record_recovery_failure();
+                Err(error)
+            }
+        }
+    }
+
+    async fn recover_session(&self, probe_error: &anyhow::Error) -> Result<()> {
         // Normal path: re-login from the scoped token. A connectivity failure
         // can make `info` fail while the local session remains valid; in that
         // case pass-cli answers `Already authenticated` to `login`. Preserve
         // the session unless pass-cli explicitly identifies local corruption.
         let login_error = match self.login_and_validate().await {
-            Ok(()) => {
-                self.healthy.store(true, Ordering::Relaxed);
-                return Ok(());
-            }
+            Ok(()) => return Ok(()),
             Err(error) => error,
         };
 
-        if !is_recoverable_session_failure(&probe_error)
+        if !is_recoverable_session_failure(probe_error)
             && !is_recoverable_session_failure(&login_error)
         {
             return Err(login_error.context(
@@ -207,12 +367,33 @@ impl AuthManager {
         self.login_and_validate()
             .await
             .context("Proton Pass login failed after purging local session state")?;
-        self.healthy.store(true, Ordering::Relaxed);
         Ok(())
     }
 
+    /// Log out of this pod's own session. Other pods hold independent sessions
+    /// from the same agent token and stay valid. Waits for an in-flight CLI
+    /// call, within a fixed bound.
+    async fn logout(&self) {
+        let wait = self.config.command_timeout.min(MAX_LOGOUT_WAIT);
+        let result = timeout(wait, async {
+            let _guard = self.command_gate.lock().await;
+            self.run_pass_cli(&["logout", "--force"], HashMap::new())
+                .await
+        })
+        .await;
+        self.healthy.store(false, Ordering::Relaxed);
+        match result {
+            Ok(Ok(_)) => info!("Proton Pass session logged out"),
+            Ok(Err(error)) => warn!(error = %error, "Proton Pass logout failed"),
+            Err(_) => warn!("Proton Pass logout timed out"),
+        }
+    }
+
     async fn login_and_validate(&self) -> Result<()> {
-        let token = read_token(&self.config.token_file)?;
+        let token = read_token(
+            &self.config.token_file,
+            self.config.allow_group_readable_secrets,
+        )?;
         let mut environment = HashMap::new();
         environment.insert("PROTON_PASS_PERSONAL_ACCESS_TOKEN".to_string(), token);
 
@@ -382,7 +563,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command.unwrap_or(BrokerCommand::Serve) {
         BrokerCommand::Serve => serve(Config::from_env()?).await,
-        BrokerCommand::Healthcheck => healthcheck(&Config::from_env()?.socket).await,
+        BrokerCommand::Healthcheck { live } => healthcheck(&Config::from_env()?.socket, live).await,
         BrokerCommand::Scoped {
             session_dir,
             arguments,
@@ -407,7 +588,43 @@ async fn main() -> Result<()> {
     }
 }
 
+/// How a listener authenticates its clients. The Unix socket relies on the
+/// filesystem permissions of its directory. The TCP listener has no such
+/// boundary, so every request must carry a configured bearer token.
+#[derive(Clone)]
+enum ListenerAccess {
+    Socket,
+    Bearer {
+        token_file: PathBuf,
+        allow_group_read: bool,
+    },
+}
+
 async fn serve(config: Config) -> Result<()> {
+    // Fail closed before any listener exists: a network listener without a
+    // usable token file must never start.
+    let tcp_access = match (&config.listen_addr, &config.auth_token_file) {
+        (Some(_), None) => bail!(
+            "PROTON_PASS_LISTEN_ADDR requires PROTON_PASS_AUTH_TOKEN_FILE; refusing to start an unauthenticated network listener"
+        ),
+        (Some(_), Some(token_file)) => {
+            load_auth_tokens(token_file, config.allow_group_readable_secrets).context(
+                "Broker auth token file is unusable; refusing to start the network listener",
+            )?;
+            Some(ListenerAccess::Bearer {
+                token_file: token_file.clone(),
+                allow_group_read: config.allow_group_readable_secrets,
+            })
+        }
+        (None, Some(_)) => {
+            warn!(
+                "PROTON_PASS_AUTH_TOKEN_FILE is set but PROTON_PASS_LISTEN_ADDR is not; no network listener starts"
+            );
+            None
+        }
+        (None, None) => None,
+    };
+
     fs::create_dir_all(&config.session_dir).context("Unable to create session directory")?;
     fs::set_permissions(&config.session_dir, fs::Permissions::from_mode(0o700))
         .context("Unable to secure session directory")?;
@@ -426,14 +643,31 @@ async fn serve(config: Config) -> Result<()> {
     fs::set_permissions(&config.socket, fs::Permissions::from_mode(0o660))
         .context("Unable to set broker socket permissions")?;
 
-    let manager = Arc::new(AuthManager::new(config.clone()));
-    if let Err(error) = manager.ensure_authenticated().await {
-        warn!(error = %error, "Initial Proton Pass authentication failed");
-    }
+    // The TCP listener exists only together with its bearer access rule.
+    let tcp = match (&config.listen_addr, tcp_access) {
+        (Some(address), Some(access)) => Some((
+            TcpListener::bind(address)
+                .await
+                .context("Unable to bind broker TCP listener")?,
+            access,
+        )),
+        _ => None,
+    };
+    let tcp_slots = Arc::new(Semaphore::new(MAX_TCP_CONNECTIONS));
+    let graceful = GracefulShutdown::new();
 
+    let mut terminate = signal(SignalKind::terminate()).context("Unable to listen for SIGTERM")?;
+    let mut interrupt = signal(SignalKind::interrupt()).context("Unable to listen for SIGINT")?;
+
+    // Authenticate in the background so the socket answers liveness checks
+    // while a slow or failing login runs.
+    let manager = Arc::new(AuthManager::new(config.clone()));
     let periodic_manager = Arc::clone(&manager);
     let check_interval = config.session_check_interval;
     tokio::spawn(async move {
+        if let Err(error) = periodic_manager.ensure_authenticated().await {
+            warn!(error = %error, "Initial Proton Pass authentication failed");
+        }
         let mut ticker = interval(check_interval);
         ticker.tick().await;
         loop {
@@ -445,42 +679,175 @@ async fn serve(config: Config) -> Result<()> {
     });
 
     info!(socket = %config.socket.display(), "Proton Pass broker is listening");
+    if let Some((listener, _)) = &tcp {
+        info!(address = ?listener.local_addr().ok(), "Proton Pass broker TCP listener requires bearer authentication");
+    }
 
     loop {
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, _) = accepted.context("Unable to accept broker connection")?;
-                let request_manager = Arc::clone(&manager);
-                tokio::spawn(async move {
-                    let service = hyper::service::service_fn(move |request| {
-                        handle_request(request, Arc::clone(&request_manager))
-                    });
-
-                    if let Err(error) = http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), service)
-                        .await
-                    {
-                        warn!(error = %error, "Broker connection failed");
-                    }
-                });
+                spawn_connection(
+                    &graceful,
+                    stream,
+                    Arc::clone(&manager),
+                    ListenerAccess::Socket,
+                    "unix".to_string(),
+                    None,
+                );
             }
-            signal = tokio::signal::ctrl_c() => {
-                signal.context("Unable to listen for shutdown signal")?;
-                info!("Shutting down Proton Pass broker");
+            accepted = accept_tcp(tcp.as_ref().map(|(listener, _)| listener)) => {
+                let Some((_, access)) = &tcp else { continue };
+                match accepted {
+                    Ok((stream, peer)) => {
+                        let Ok(permit) = Arc::clone(&tcp_slots).try_acquire_owned() else {
+                            warn!(peer = %peer, "Rejecting TCP connection: too many open connections");
+                            continue;
+                        };
+                        spawn_connection(
+                            &graceful,
+                            stream,
+                            Arc::clone(&manager),
+                            access.clone(),
+                            peer.to_string(),
+                            Some(permit),
+                        );
+                    }
+                    Err(error) => {
+                        // A transient accept failure must not stop the broker.
+                        warn!(error = %error, "Unable to accept broker TCP connection");
+                        sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            }
+            _ = terminate.recv() => {
+                info!("Received SIGTERM; shutting down Proton Pass broker");
+                break;
+            }
+            _ = interrupt.recv() => {
+                info!("Received SIGINT; shutting down Proton Pass broker");
                 break;
             }
         }
     }
 
+    // Stop accepting, then let in-flight requests finish within a fixed bound.
+    // Idle keep-alive connections close at once.
+    drop(listener);
+    drop(tcp);
     let _ = fs::remove_file(&config.socket);
+    if timeout(SHUTDOWN_DRAIN_TIMEOUT, graceful.shutdown())
+        .await
+        .is_err()
+    {
+        warn!("Open broker connections did not finish before the shutdown deadline");
+    }
+
+    if config.logout_on_shutdown {
+        manager.logout().await;
+    }
     Ok(())
+}
+
+/// Accept on the optional TCP listener; wait forever when there is none.
+async fn accept_tcp(
+    listener: Option<&TcpListener>,
+) -> std::io::Result<(tokio::net::TcpStream, SocketAddr)> {
+    match listener {
+        Some(listener) => listener.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Serve one connection on its own task. A TCP connection holds a connection
+/// slot (`permit`) until it closes and must send its headers promptly; hyper
+/// applies the header timeout also while a keep-alive connection is idle.
+fn spawn_connection<S>(
+    graceful: &GracefulShutdown,
+    stream: S,
+    manager: Arc<AuthManager>,
+    access: ListenerAccess,
+    peer: String,
+    permit: Option<OwnedSemaphorePermit>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let service = hyper::service::service_fn(move |request| {
+        handle_request(request, Arc::clone(&manager), access.clone(), peer.clone())
+    });
+
+    let mut builder = http1::Builder::new();
+    if permit.is_some() {
+        builder
+            .timer(TokioTimer::new())
+            .header_read_timeout(TCP_HEADER_READ_TIMEOUT);
+    }
+    let connection = graceful.watch(builder.serve_connection(TokioIo::new(stream), service));
+    tokio::spawn(async move {
+        if let Err(error) = connection.await {
+            warn!(error = %error, "Broker connection failed");
+        }
+        drop(permit);
+    });
+}
+
+/// Reject the request unless the listener's access rule admits it. Returns the
+/// response to send when the request is not admitted.
+fn authorize_request(
+    headers: &HeaderMap,
+    access: &ListenerAccess,
+    peer: &str,
+) -> Option<Response<ResponseBody>> {
+    let ListenerAccess::Bearer {
+        token_file,
+        allow_group_read,
+    } = access
+    else {
+        return None;
+    };
+
+    // Re-read per request: a rotated Secret takes effect without a restart,
+    // and an unreadable file denies every request.
+    let tokens = match load_auth_tokens(token_file, *allow_group_read) {
+        Ok(tokens) => tokens,
+        Err(error) => {
+            error!(error = %error, "Broker auth tokens are unavailable; denying request");
+            return Some(json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({"error": "authentication unavailable"}),
+            ));
+        }
+    };
+    if bearer_authorized(headers, &tokens) {
+        return None;
+    }
+
+    warn!(peer = %peer, "Rejected request without a valid bearer token");
+    let mut response = json_response(
+        StatusCode::UNAUTHORIZED,
+        serde_json::json!({"error": "unauthorized"}),
+    );
+    response.headers_mut().insert(
+        hyper::header::WWW_AUTHENTICATE,
+        hyper::header::HeaderValue::from_static("Bearer"),
+    );
+    Some(response)
 }
 
 async fn handle_request(
     request: Request<Incoming>,
     manager: Arc<AuthManager>,
+    access: ListenerAccess,
+    peer: String,
 ) -> Result<Response<ResponseBody>, std::convert::Infallible> {
+    if let Some(denied) = authorize_request(request.headers(), &access, &peer) {
+        return Ok(denied);
+    }
+
     let response = match (request.method(), request.uri().path()) {
+        (&Method::GET, "/livez") => {
+            json_response(StatusCode::OK, serde_json::json!({"status": "alive"}))
+        }
         (&Method::GET, "/healthz") => {
             if manager.is_healthy() {
                 json_response(StatusCode::OK, serde_json::json!({"status": "ok"}))
@@ -674,11 +1041,23 @@ fn validate_reason(reason: &str) -> Result<()> {
     Ok(())
 }
 
-fn read_token(path: &Path) -> Result<String> {
-    let metadata = fs::metadata(path).context("Unable to inspect Proton Pass token file")?;
-    if metadata.permissions().mode() & 0o077 != 0 {
-        bail!("Proton Pass token file must not be accessible by group or others");
+/// Reject a secret file that other users can access. The group read bit is
+/// tolerated only when the operator opted in; it never allows group write,
+/// group execute or any access for others.
+fn check_private_file(path: &Path, allow_group_read: bool, label: &str) -> Result<()> {
+    let metadata = fs::metadata(path).with_context(|| format!("Unable to inspect {label}"))?;
+    let forbidden = if allow_group_read { 0o037 } else { 0o077 };
+    if metadata.permissions().mode() & forbidden != 0 {
+        if allow_group_read {
+            bail!("{label} must not be writable by its group or accessible by others");
+        }
+        bail!("{label} must not be accessible by group or others");
     }
+    Ok(())
+}
+
+fn read_token(path: &Path, allow_group_read: bool) -> Result<String> {
+    check_private_file(path, allow_group_read, "Proton Pass token file")?;
 
     let token = fs::read_to_string(path)
         .context("Unable to read Proton Pass token file")?
@@ -690,12 +1069,83 @@ fn read_token(path: &Path) -> Result<String> {
     Ok(token)
 }
 
-async fn healthcheck(socket: &Path) -> Result<()> {
+/// Load the bearer tokens that may use the network listener, one per line.
+/// Several tokens allow a rotation without downtime. An unreadable or empty
+/// file is an error, so callers fail closed.
+fn load_auth_tokens(path: &Path, allow_group_read: bool) -> Result<Vec<String>> {
+    check_private_file(path, allow_group_read, "Broker auth token file")?;
+    let content = fs::read_to_string(path).context("Unable to read broker auth token file")?;
+
+    let mut tokens = Vec::new();
+    for line in content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        if line.len() < MIN_AUTH_TOKEN_BYTES {
+            bail!("Broker auth tokens must be at least {MIN_AUTH_TOKEN_BYTES} characters");
+        }
+        // Clients would otherwise hold a credential for the Proton account.
+        if line.starts_with("pst_") {
+            bail!("Broker auth tokens must not be Proton Pass agent tokens");
+        }
+        if line.len() > MAX_AUTH_TOKEN_BYTES || !line.bytes().all(|byte| byte.is_ascii_graphic()) {
+            bail!("Broker auth token file has an invalid format");
+        }
+        tokens.push(line.to_string());
+    }
+    if tokens.is_empty() {
+        bail!("Broker auth token file contains no token");
+    }
+    if tokens.len() > MAX_AUTH_TOKENS {
+        bail!("Broker auth token file contains more than {MAX_AUTH_TOKENS} tokens");
+    }
+    Ok(tokens)
+}
+
+/// Compare without an early exit on the first differing byte. Only the length
+/// of the longer input influences the running time.
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let mut difference = left.len() ^ right.len();
+    for index in 0..left.len().max(right.len()) {
+        difference |= usize::from(
+            left.get(index).copied().unwrap_or(0) ^ right.get(index).copied().unwrap_or(0),
+        );
+    }
+    std::hint::black_box(difference) == 0
+}
+
+/// True only for exactly one `Authorization: Bearer <token>` header whose token
+/// equals a configured token. Every configured token is compared.
+fn bearer_authorized(headers: &HeaderMap, tokens: &[String]) -> bool {
+    let mut values = headers.get_all(AUTHORIZATION).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return false;
+    };
+    let Some((scheme, presented)) = value.to_str().ok().and_then(|v| v.split_once(' ')) else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") || presented.is_empty() {
+        return false;
+    }
+
+    let mut matched = false;
+    for token in tokens {
+        matched |= constant_time_eq(presented.as_bytes(), token.as_bytes());
+    }
+    matched
+}
+
+async fn healthcheck(socket: &Path, live: bool) -> Result<()> {
+    let path = if live { "/livez" } else { "/healthz" };
     let mut stream = timeout(Duration::from_secs(5), UnixStream::connect(socket))
         .await
         .context("Broker healthcheck connection timed out")??;
     stream
-        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
         .await
         .context("Unable to send healthcheck request")?;
 
@@ -789,11 +1239,11 @@ mod tests {
 
         fs::set_permissions(&token_path, fs::Permissions::from_mode(0o644))
             .expect("set permissions");
-        assert!(read_token(&token_path).is_err());
+        assert!(read_token(&token_path, false).is_err());
 
         fs::set_permissions(&token_path, fs::Permissions::from_mode(0o400))
             .expect("set permissions");
-        assert_eq!(read_token(&token_path).unwrap(), "pst_example::key");
+        assert_eq!(read_token(&token_path, false).unwrap(), "pst_example::key");
     }
 
     #[tokio::test]
@@ -886,6 +1336,241 @@ mod tests {
         manager.purge_session_state().unwrap();
     }
 
+    #[test]
+    fn group_readable_secret_is_accepted_only_when_enabled() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let token_path = directory.path().join("token");
+        fs::write(&token_path, "pst_example::key\n").expect("write token");
+
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o440))
+            .expect("set permissions");
+        assert!(read_token(&token_path, false).is_err());
+        assert_eq!(read_token(&token_path, true).unwrap(), "pst_example::key");
+
+        // The opt-in never admits group write, group execute or other access.
+        for mode in [0o460, 0o450, 0o404, 0o444] {
+            fs::set_permissions(&token_path, fs::Permissions::from_mode(mode))
+                .expect("set permissions");
+            assert!(read_token(&token_path, true).is_err(), "mode {mode:o}");
+        }
+    }
+
+    fn auth_headers(values: &[&str]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for value in values {
+            headers.append(AUTHORIZATION, value.parse().unwrap());
+        }
+        headers
+    }
+
+    const TOKEN_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const TOKEN_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    #[test]
+    fn bearer_authorization_accepts_only_a_configured_token() {
+        let tokens = vec![TOKEN_A.to_string(), TOKEN_B.to_string()];
+        assert!(bearer_authorized(
+            &auth_headers(&[&format!("Bearer {TOKEN_A}")]),
+            &tokens
+        ));
+        assert!(bearer_authorized(
+            &auth_headers(&[&format!("bearer {TOKEN_B}")]),
+            &tokens
+        ));
+
+        // Missing, wrong, truncated, extended, empty, other scheme, duplicate.
+        assert!(!bearer_authorized(&HeaderMap::new(), &tokens));
+        assert!(!bearer_authorized(
+            &auth_headers(&["Bearer cccccccccccccccccccccccccccccccccccccccc"]),
+            &tokens
+        ));
+        assert!(!bearer_authorized(
+            &auth_headers(&[&format!("Bearer {}", &TOKEN_A[1..])]),
+            &tokens
+        ));
+        assert!(!bearer_authorized(
+            &auth_headers(&[&format!("Bearer {TOKEN_A}x")]),
+            &tokens
+        ));
+        assert!(!bearer_authorized(&auth_headers(&["Bearer "]), &tokens));
+        assert!(!bearer_authorized(&auth_headers(&["Bearer"]), &tokens));
+        assert!(!bearer_authorized(
+            &auth_headers(&[&format!("Basic {TOKEN_A}")]),
+            &tokens
+        ));
+        assert!(!bearer_authorized(
+            &auth_headers(&[&format!("Bearer {TOKEN_A}"), &format!("Bearer {TOKEN_A}")]),
+            &tokens
+        ));
+    }
+
+    #[test]
+    fn bearer_authorization_fails_closed_without_configured_tokens() {
+        assert!(!bearer_authorized(
+            &auth_headers(&[&format!("Bearer {TOKEN_A}")]),
+            &[]
+        ));
+        assert!(!bearer_authorized(&auth_headers(&["Bearer "]), &[]));
+    }
+
+    #[test]
+    fn constant_time_comparison_matches_equality() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"token", b"token"));
+        assert!(!constant_time_eq(b"token", b"tokeN"));
+        assert!(!constant_time_eq(b"token", b"token2"));
+        assert!(!constant_time_eq(b"token2", b"token"));
+        assert!(!constant_time_eq(b"", b"x"));
+        // Zero padding of the shorter input must not hide a length difference.
+        assert!(!constant_time_eq(b"token", b"token\0"));
+        assert!(!constant_time_eq(b"", b"\0"));
+    }
+
+    #[test]
+    fn auth_token_file_rejects_unusable_content() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let path = directory.path().join("auth");
+        let write = |content: &str| {
+            fs::write(&path, content).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        };
+        let _ = fs::remove_file(&path);
+        assert!(load_auth_tokens(&path, false).is_err(), "missing file");
+
+        for content in [
+            "",
+            "\n  \n",
+            "short-token",
+            "contains a space and is long enough to pass the minimum size",
+            "pst_agent-token-that-is-long-enough::0123456789abcdef",
+            &"x".repeat(MAX_AUTH_TOKEN_BYTES + 1),
+        ] {
+            let _ = fs::remove_file(&path);
+            write(content);
+            assert!(load_auth_tokens(&path, false).is_err(), "{content:?}");
+        }
+
+        let _ = fs::remove_file(&path);
+        write(&format!("{TOKEN_A}\n\n{TOKEN_B}\n"));
+        assert_eq!(
+            load_auth_tokens(&path, false).unwrap(),
+            vec![TOKEN_A.to_string(), TOKEN_B.to_string()]
+        );
+
+        let _ = fs::remove_file(&path);
+        write(&format!("{TOKEN_A}\n").repeat(MAX_AUTH_TOKENS + 1));
+        assert!(load_auth_tokens(&path, false).is_err(), "too many tokens");
+
+        let _ = fs::remove_file(&path);
+        fs::write(&path, format!("{TOKEN_A}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_auth_tokens(&path, false).is_err(), "world readable");
+    }
+
+    #[tokio::test]
+    async fn failed_recovery_suppresses_further_logins_during_backoff() {
+        let test = BrokerTest::new_login_failing();
+        let mut config = test.config();
+        config.login_backoff_initial = Duration::from_secs(30);
+        config.login_backoff_max = Duration::from_secs(60);
+        let manager = AuthManager::new(config);
+
+        let first = manager.ensure_authenticated().await.unwrap_err();
+        assert!(!first.to_string().contains("suppressed"));
+        let second = manager.ensure_authenticated().await.unwrap_err();
+        assert!(
+            second.to_string().contains("suppressed"),
+            "unexpected error: {second}"
+        );
+        assert!(!manager.is_healthy());
+
+        let log = fs::read_to_string(&test.log_path).unwrap();
+        assert_eq!(log.matches("login attempt").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn default_configuration_retries_login_without_backoff() {
+        let test = BrokerTest::new_login_failing();
+        let manager = AuthManager::new(test.config());
+        assert_eq!(DEFAULT_LOGIN_BACKOFF_SECONDS, 0);
+
+        for _ in 0..3 {
+            let error = manager.ensure_authenticated().await.unwrap_err();
+            assert!(!error.to_string().contains("suppressed"));
+        }
+        assert!(manager.login_backoff_remaining().is_none());
+        let log = fs::read_to_string(&test.log_path).unwrap();
+        assert_eq!(log.matches("login attempt").count(), 3);
+    }
+
+    #[tokio::test]
+    async fn login_is_retried_after_the_backoff_expires() {
+        let test = BrokerTest::new_login_failing();
+        let mut config = test.config();
+        config.login_backoff_initial = Duration::from_millis(10);
+        config.login_backoff_max = Duration::from_millis(10);
+        let manager = AuthManager::new(config);
+
+        manager.ensure_authenticated().await.unwrap_err();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let second = manager.ensure_authenticated().await.unwrap_err();
+        assert!(!second.to_string().contains("suppressed"));
+
+        let log = fs::read_to_string(&test.log_path).unwrap();
+        assert_eq!(log.matches("login attempt").count(), 2);
+    }
+
+    #[tokio::test]
+    async fn backoff_grows_exponentially_up_to_its_maximum() {
+        let test = BrokerTest::new();
+        let mut config = test.config();
+        config.login_backoff_initial = Duration::from_secs(10);
+        config.login_backoff_max = Duration::from_secs(40);
+        let manager = AuthManager::new(config);
+
+        let mut remaining = Vec::new();
+        for _ in 0..5 {
+            manager.record_recovery_failure();
+            remaining.push(manager.login_backoff_remaining().unwrap().0);
+        }
+        // Each delay is the base plus at most 20% jitter, never above the cap.
+        for (delay, base) in remaining.iter().zip([10, 20, 40, 40, 40]) {
+            assert!(*delay <= Duration::from_secs(40));
+            assert!(*delay > Duration::from_secs(base) - Duration::from_secs(1));
+        }
+
+        manager.record_recovery_success();
+        assert!(manager.login_backoff_remaining().is_none());
+    }
+
+    #[tokio::test]
+    async fn successful_probe_clears_the_backoff() {
+        let test = BrokerTest::new_transient_network_failure();
+        let mut config = test.config();
+        config.login_backoff_initial = Duration::from_secs(30);
+        let manager = AuthManager::new(config);
+
+        manager.ensure_authenticated().await.unwrap_err();
+        assert!(manager.login_backoff_remaining().is_some());
+
+        fs::write(&test.state_path, "network-up").unwrap();
+        manager.ensure_authenticated().await.unwrap();
+        assert!(manager.login_backoff_remaining().is_none());
+    }
+
+    #[tokio::test]
+    async fn logout_runs_the_forced_logout_command() {
+        let test = BrokerTest::new();
+        let manager = AuthManager::new(test.config());
+        manager.ensure_authenticated().await.unwrap();
+
+        manager.logout().await;
+
+        assert!(!manager.is_healthy());
+        let log = fs::read_to_string(&test.log_path).unwrap();
+        assert!(log.contains("logout --force"));
+    }
+
     struct BrokerTest {
         _directory: tempfile::TempDir,
         pass_cli_path: PathBuf,
@@ -929,6 +1614,9 @@ case "$1" in
   item)
     printf 'item view %s reason=%s\n' "$3" "$PROTON_PASS_AGENT_REASON" >> "$log"
     printf 'super-secret\n'
+    ;;
+  logout)
+    printf 'logout %s\n' "$2" >> "$log"
     ;;
   *)
     exit 1
@@ -1116,6 +1804,52 @@ esac
             }
         }
 
+        /// Build a harness whose `login` always fails, counting each attempt.
+        fn new_login_failing() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let pass_cli_path = directory.path().join("pass-cli");
+            let token_path = directory.path().join("token");
+            let session_path = directory.path().join("session");
+            let state_path = directory.path().join("state");
+            let log_path = directory.path().join("commands-login-failing.log");
+
+            fs::create_dir(&session_path).unwrap();
+            fs::write(&token_path, "pst_example::key\n").unwrap();
+            fs::set_permissions(&token_path, fs::Permissions::from_mode(0o400)).unwrap();
+
+            let script = format!(
+                r#"#!/bin/sh
+set -eu
+case "$1" in
+  info)
+    echo 'Error: failed to authenticate: invalid token' >&2
+    exit 1
+    ;;
+  login)
+    printf 'login attempt\n' >> "{}"
+    echo 'Error: failed to authenticate: invalid token' >&2
+    exit 1
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+                log_path.display()
+            );
+            fs::write(&pass_cli_path, script).unwrap();
+            fs::set_permissions(&pass_cli_path, fs::Permissions::from_mode(0o700)).unwrap();
+
+            Self {
+                _directory: directory,
+                pass_cli_path,
+                token_path,
+                session_path,
+                state_path,
+                log_path,
+            }
+        }
+
         fn config(&self) -> Config {
             Config {
                 socket: self.session_path.join("broker.sock"),
@@ -1124,6 +1858,12 @@ esac
                 pass_cli: self.pass_cli_path.clone(),
                 command_timeout: Duration::from_secs(2),
                 session_check_interval: Duration::from_secs(300),
+                listen_addr: None,
+                auth_token_file: None,
+                allow_group_readable_secrets: false,
+                logout_on_shutdown: false,
+                login_backoff_initial: Duration::ZERO,
+                login_backoff_max: Duration::from_secs(300),
             }
         }
     }
