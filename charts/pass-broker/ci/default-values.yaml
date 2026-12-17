@@ -1,0 +1,7 @@
+# Minimal settings: only the required values.
+image:
+  tag: ci-render-only
+agentToken:
+  existingSecret: pass-broker-agent-token
+auth:
+  existingSecret: pass-broker-auth
