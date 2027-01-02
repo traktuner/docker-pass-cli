@@ -11,7 +11,7 @@ use std::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -35,7 +35,7 @@ use tokio::{
     process::Command,
     signal::unix::{SignalKind, signal},
     sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore},
-    time::{interval, sleep, sleep_until, timeout},
+    time::{Instant, interval_at, sleep, sleep_until, timeout},
 };
 use tracing::{error, info, warn};
 
@@ -54,7 +54,7 @@ const MAX_AUTH_TOKEN_BYTES: usize = 512;
 const MAX_AUTH_TOKENS: usize = 8;
 const MAX_TCP_CONNECTIONS: usize = 64;
 const TCP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
-const REQUEST_BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const TCP_BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Shutdown bounds. Kubernetes needs `terminationGracePeriodSeconds` above
 /// the preStop delay plus both values.
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
@@ -125,6 +125,20 @@ impl Config {
             .filter(|value| !value.is_empty())
             .map(PathBuf::from);
 
+        let login_backoff_initial = env_backoff(
+            "PROTON_PASS_LOGIN_BACKOFF_SECONDS",
+            DEFAULT_LOGIN_BACKOFF_SECONDS,
+        )?;
+        let login_backoff_max = env_backoff(
+            "PROTON_PASS_LOGIN_BACKOFF_MAX_SECONDS",
+            DEFAULT_LOGIN_BACKOFF_MAX_SECONDS,
+        )?;
+        if login_backoff_initial > login_backoff_max {
+            bail!(
+                "PROTON_PASS_LOGIN_BACKOFF_SECONDS must not exceed PROTON_PASS_LOGIN_BACKOFF_MAX_SECONDS"
+            );
+        }
+
         Ok(Self {
             listen_addr,
             auth_token_file,
@@ -133,14 +147,8 @@ impl Config {
                 false,
             )?,
             logout_on_shutdown: env_bool("PROTON_PASS_LOGOUT_ON_SHUTDOWN", false)?,
-            login_backoff_initial: env_backoff(
-                "PROTON_PASS_LOGIN_BACKOFF_SECONDS",
-                DEFAULT_LOGIN_BACKOFF_SECONDS,
-            )?,
-            login_backoff_max: env_backoff(
-                "PROTON_PASS_LOGIN_BACKOFF_MAX_SECONDS",
-                DEFAULT_LOGIN_BACKOFF_MAX_SECONDS,
-            )?,
+            login_backoff_initial,
+            login_backoff_max,
             socket: env_path("PROTON_PASS_SOCKET", DEFAULT_SOCKET),
             session_dir: env_path("PROTON_PASS_SESSION_DIR", DEFAULT_SESSION_DIR),
             token_file: env_path("PROTON_PASS_TOKEN_FILE", DEFAULT_TOKEN_FILE),
@@ -311,23 +319,32 @@ impl AuthManager {
     }
 
     async fn check_session_periodically(&self) {
-        let mut ticker = interval(self.config.session_check_interval);
+        if let Err(error) = self.ensure_authenticated().await {
+            warn!(error = %error, "Initial Proton Pass authentication failed");
+        }
+
+        let period = self.config.session_check_interval;
+        let mut ticker = (!period.is_zero()).then(|| interval_at(Instant::now() + period, period));
         loop {
             let retry_at = self.lock_backoff().retry_at;
             tokio::select! {
                 _ = self.backoff_changed.notified() => continue,
                 _ = async {
-                    if let Some(retry_at) = retry_at {
-                        sleep_until(retry_at.into()).await;
-                    } else {
-                        ticker.tick().await;
+                    match retry_at {
+                        Some(deadline) => sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => {}
+                _ = async {
+                    match &mut ticker {
+                        Some(ticker) => { ticker.tick().await; }
+                        None => std::future::pending().await,
                     }
                 } => {}
             }
             if let Err(error) = self.ensure_authenticated().await {
                 warn!(error = %error, "Proton Pass session check failed");
             }
-            ticker.reset();
         }
     }
 
@@ -481,6 +498,7 @@ impl AuthManager {
                         .is_err()
                 {
                     self.healthy.store(false, Ordering::Relaxed);
+                    self.record_recovery_failure();
                 }
                 retry
             }
@@ -885,7 +903,9 @@ async fn handle_request(
                 )
             }
         }
-        (&Method::POST, "/v1/resolve") => match read_limited_body(request.into_body()).await {
+        (&Method::POST, "/v1/resolve") => match read_limited_body(request.into_body(), &access)
+            .await
+        {
             Ok(body) => match serde_json::from_slice::<ResolveRequest>(&body) {
                 Ok(payload) => match resolve_detached(manager, payload).await {
                     Ok(value) => match serde_json::to_value(ResolveResponse { value: &value }) {
@@ -950,8 +970,11 @@ async fn resolve_detached(manager: Arc<AuthManager>, payload: ResolveRequest) ->
     .context("Secret lookup task failed")?
 }
 
-async fn read_limited_body(mut body: Incoming) -> std::result::Result<Vec<u8>, StatusCode> {
-    timeout(REQUEST_BODY_READ_TIMEOUT, async {
+async fn read_limited_body(
+    mut body: Incoming,
+    access: &ListenerAccess,
+) -> std::result::Result<Vec<u8>, StatusCode> {
+    let read = async {
         let mut collected = Vec::new();
         while let Some(frame) = body.frame().await {
             let frame: Frame<Bytes> = frame.map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -963,9 +986,14 @@ async fn read_limited_body(mut body: Incoming) -> std::result::Result<Vec<u8>, S
             }
         }
         Ok(collected)
-    })
-    .await
-    .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+    };
+
+    match access {
+        ListenerAccess::Socket => read.await,
+        ListenerAccess::Bearer { .. } => timeout(TCP_BODY_READ_TIMEOUT, read)
+            .await
+            .map_err(|_| StatusCode::REQUEST_TIMEOUT)?,
+    }
 }
 
 fn json_response(status: StatusCode, value: serde_json::Value) -> Response<ResponseBody> {

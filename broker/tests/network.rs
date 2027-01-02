@@ -46,6 +46,7 @@ state="{root}/state"
 log="{root}/commands.log"
 case "$1" in
   info)
+    printf 'probe\n' >> "$log"
     if [ -f "{root}/pause-probe" ]; then
       printf 'probe waiting\n' >> "$log"
       while [ ! -f "{root}/release-probe" ]; do sleep 0.02; done
@@ -64,6 +65,10 @@ case "$1" in
     ;;
   item)
     test -f "$state"
+    if [ -f "{root}/invalidate-on-lookup" ]; then
+      rm -f "$state" "{root}/invalidate-on-lookup"
+      exit 1
+    fi
     if [ "$8" = "MISSING" ]; then exit 1; fi
     if [ -f "{root}/slow" ]; then sleep 1; fi
     printf 'item view %s reason=%s\n' "$3 $4 $5 $6 $7 $8" "$PROTON_PASS_AGENT_REASON" >> "$log"
@@ -201,6 +206,7 @@ esac
             }
             if Instant::now() >= deadline {
                 let _ = child.kill();
+                let _ = child.wait();
                 panic!("broker kept running although it must refuse to start");
             }
             sleep(Duration::from_millis(25));
@@ -437,6 +443,25 @@ fn broker_refuses_to_start_a_network_listener_without_a_usable_token() {
 }
 
 #[test]
+fn broker_refuses_a_backoff_maximum_below_the_initial_delay() {
+    let fixture = Fixture::new();
+
+    for maximum in ["0", "10"] {
+        let mut command = fixture.command();
+        command
+            .env("PROTON_PASS_LOGIN_BACKOFF_SECONDS", "20")
+            .env("PROTON_PASS_LOGIN_BACKOFF_MAX_SECONDS", maximum);
+
+        assert!(
+            !fixture.exit_status_of(command).success(),
+            "maximum {maximum}"
+        );
+        assert!(!fixture.socket().exists(), "maximum {maximum}");
+        assert!(fixture.log().is_empty(), "maximum {maximum}");
+    }
+}
+
+#[test]
 fn group_readable_token_file_needs_the_explicit_opt_in() {
     let mut fixture = Fixture::new();
     fixture.write_auth_token(AUTH_TOKEN, 0o440);
@@ -543,6 +568,44 @@ fn liveness_check_passes_while_the_session_is_unhealthy() {
 }
 
 #[test]
+fn unix_socket_authenticates_at_startup_with_periodic_checks_disabled() {
+    let mut fixture = Fixture::new();
+    let mut command = fixture.command();
+    command
+        .env("PROTON_PASS_SESSION_CHECK_SECONDS", "0")
+        .env("PROTON_PASS_LOGIN_BACKOFF_MAX_SECONDS", "0");
+    fixture.start(command);
+
+    let log = fixture.log();
+    assert_eq!(count(&log, "login"), 1);
+    assert_eq!(count(&log, "probe\n"), 2);
+    assert_eq!(fixture.unix("POST", "/v1/resolve", REQUEST).status, 200);
+}
+
+#[test]
+fn periodic_session_checks_continue_during_a_login_backoff() {
+    let mut fixture = Fixture::new();
+    fs::write(fixture.root.join("login-fails"), "").unwrap();
+    let mut command = fixture.tcp_command();
+    command
+        .env("PROTON_PASS_LOGIN_BACKOFF_SECONDS", "300")
+        .env("PROTON_PASS_SESSION_CHECK_SECONDS", "1");
+    fixture.child = Some(command.spawn().unwrap());
+
+    fixture.wait_until(|| fixture.log().contains("attempt failed"));
+    fixture.wait_until(|| count(&fixture.log(), "probe\n") >= 2);
+    assert!(!fixture.healthy());
+
+    // A session that becomes usable can restore readiness during the delay
+    // without initiating a second login.
+    fs::write(fixture.root.join("state"), "").unwrap();
+    fixture.wait_until(|| fixture.healthy());
+    let log = fixture.log();
+    assert_eq!(count(&log, "attempt start"), 1, "{log}");
+    assert_eq!(count(&log, "login\n"), 0, "{log}");
+}
+
+#[test]
 fn background_authentication_retries_before_the_next_session_check() {
     let mut fixture = Fixture::new();
     let fail_login = fixture.root.join("login-fails");
@@ -585,6 +648,29 @@ fn background_authentication_retries_a_failed_request_recovery() {
 }
 
 #[test]
+fn background_authentication_retries_when_the_recovered_session_fails_again() {
+    let mut fixture = Fixture::new();
+    let mut command = fixture.tcp_command();
+    command
+        .env("PROTON_PASS_LOGIN_BACKOFF_SECONDS", "1")
+        .env("PROTON_PASS_SESSION_CHECK_SECONDS", "300");
+    fixture.start(command);
+
+    // Invalidate the current session, then lose the new one on the retried
+    // lookup. A Service won't direct a second request to an unready pod.
+    fs::remove_file(fixture.root.join("state")).unwrap();
+    fs::write(fixture.root.join("invalidate-on-lookup"), "").unwrap();
+    let reply = fixture.tcp("POST", "/v1/resolve", &Fixture::bearer(AUTH_TOKEN), REQUEST);
+
+    assert_eq!(reply.status, 502);
+    assert_eq!(count(&fixture.log(), "login\n"), 2);
+    assert!(!fixture.healthy());
+    fixture.wait_until(|| fixture.healthy());
+    assert_eq!(count(&fixture.log(), "login\n"), 3);
+    assert_eq!(fixture.unix("POST", "/v1/resolve", REQUEST).status, 200);
+}
+
+#[test]
 fn tcp_resolve_times_out_an_incomplete_request_body() {
     let mut fixture = Fixture::new();
     fixture.start(fixture.tcp_command());
@@ -602,6 +688,40 @@ fn tcp_resolve_times_out_an_incomplete_request_body() {
     stream.read_to_string(&mut reply).unwrap();
     assert!(reply.starts_with("HTTP/1.1 408 "), "unexpected HTTP status");
     assert!(!fixture.log().contains("item view"));
+}
+
+#[test]
+fn unix_socket_can_finish_a_request_body_after_the_tcp_deadline() {
+    let mut fixture = Fixture::new();
+    fixture.start(fixture.tcp_command());
+    let mut stream = UnixStream::connect(fixture.socket()).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(11)))
+        .unwrap();
+    let request = format!(
+        "POST /v1/resolve HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",
+        REQUEST.len()
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+
+    // Wait until the broker starts reading the body before withholding it.
+    let mut interim = [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
+    stream.read_exact(&mut interim).unwrap();
+    assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+    let mut byte = [0];
+    let error = stream
+        .read(&mut byte)
+        .expect_err("reply before the Unix body arrived");
+    assert!(matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    ));
+
+    stream.write_all(REQUEST.as_bytes()).unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 200 "), "unexpected HTTP status");
+    assert!(reply.ends_with(r#"{"value":"edge-secret"}"#));
 }
 
 #[test]

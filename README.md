@@ -43,7 +43,7 @@ package manager.
 | `PROTON_PASS_TOKEN_FILE` | `/run/secrets/proton_pass_agent_token` |
 | `PROTON_PASS_CLI` | `/usr/local/bin/pass-cli` |
 | `PROTON_PASS_COMMAND_TIMEOUT_SECONDS` | `60` |
-| `PROTON_PASS_SESSION_CHECK_SECONDS` | `300` |
+| `PROTON_PASS_SESSION_CHECK_SECONDS` | `300` (`0` disables periodic checks) |
 | `PROTON_PASS_LISTEN_ADDR` | unset (no TCP listener) |
 | `PROTON_PASS_AUTH_TOKEN_FILE` | unset |
 | `PROTON_PASS_ALLOW_GROUP_READABLE_SECRETS` | `false` |
@@ -58,10 +58,13 @@ be accessible by group or others (`0400` or `0600`).
 
 The broker stops on `SIGTERM` or `SIGINT`. It finishes open requests for up to
 15 seconds. With `PROTON_PASS_LOGOUT_ON_SHUTDOWN=true` it then logs out of its
-session. A login backoff delays the next login after a failed session
-recovery. With backoff enabled, the broker retries in the background when the
-delay expires. The delay doubles from `PROTON_PASS_LOGIN_BACKOFF_SECONDS` up
-to the maximum and is shortened by up to 20% jitter.
+session. The broker authenticates at startup even with periodic checks disabled.
+A login backoff delays the next login after a failed session recovery.
+During the delay, periodic checks can still detect a usable session. If the
+session is still unusable when the delay expires, the broker retries in the
+background. The delay doubles from `PROTON_PASS_LOGIN_BACKOFF_SECONDS` up to
+the maximum and is shortened by up to 20% jitter. The maximum must be at least
+the initial delay.
 
 ## API
 
