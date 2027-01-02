@@ -336,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "proton-pass-broker"
-version = "2.8.2-1"
+version = "2.8.2-2"
 dependencies = [
  "anyhow",
  "bytes",
