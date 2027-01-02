@@ -61,3 +61,29 @@
   attestation. A published `<version>` image is never rebuilt: a re-run reuses
   it only when its revision label equals the commit, else it fails
   (`.github/workflows/container.yml`, `scripts/release-notes.sh`).
+- CONSTRAINT: Keep `PROTON_PASS_ALLOW_GROUP_READABLE_SECRETS=true` in the
+  Helm chart and never relax the default `0o077` check for it. Kubernetes
+  Secret volumes with `fsGroup` mount files as `0440` even with
+  `defaultMode: 0400`, and without `fsGroup` UID 1001 cannot read the
+  root-owned file. The opt-in admits only group read; group write, group
+  execute and other access stay rejected (`broker/src/main.rs`
+  `check_private_file`, `charts/pass-broker/templates/deployment.yaml`).
+- CONSTRAINT: Label every Secret that an ESO webhook store references with
+  `external-secrets.io/type: webhook`. ESO v1.3.2 hard-codes
+  `EnforceLabels = true` in the webhook provider, so an unlabelled bearer-token
+  Secret fails every sync before any request reaches the broker
+  (`providers/v1/webhook/webhook.go` in ESO, `charts/pass-broker/README.md`).
+- CONSTRAINT: Keep `| trim` on the token in the ESO webhook `Authorization`
+  header template. `kubectl create secret --from-file` keeps a trailing
+  newline, ESO v1.3.2 copies the Secret value into the header unchanged, and
+  Go's `net/http` then refuses to send the request (`invalid header field
+  value`), so no request reaches the broker. The broker trims its own token
+  file, which hides the fault in broker-side tests
+  (`charts/pass-broker/templates/clustersecretstore.yaml`).
+- CONSTRAINT: Keep `/v1/resolve` on a detached task (`resolve_detached`).
+  hyper drops the request future when the client disconnects; a lookup that
+  started a session recovery then kills its `pass-cli login` child and never
+  records the failure, so every client retry (ESO `timeout`) starts a new
+  login and the backoff never engages. Regression test:
+  `client_disconnect_does_not_cancel_session_recovery_or_its_backoff`
+  (`broker/src/main.rs`, `broker/tests/network.rs`).
