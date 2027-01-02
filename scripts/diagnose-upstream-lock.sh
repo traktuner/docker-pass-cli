@@ -4,15 +4,15 @@
 # Cargo.toml and Cargo.lock, also when the normalization rejects the change.
 set -euo pipefail
 
-rust_version="$(sed -n 's/^ARG RUST_VERSION=//p' Dockerfile)"
+rust_image="$(sed -n 's/^ARG RUST_BUILD_IMAGE=//p' Dockerfile)"
 pass_commit="$(sed -n 's/^ARG PROTON_PASS_COMMIT=//p' Dockerfile)"
-[[ "$rust_version" =~ ^[0-9]+\.[0-9]+$ ]]
+[[ "$rust_image" =~ ^rust:([0-9]+\.){2}[0-9]+-[a-z0-9.-]+(@sha256:[0-9a-f]{64})?$ ]]
 [[ "$pass_commit" =~ ^[0-9a-f]{40}$ ]]
 
 docker run --rm \
   --volume "$PWD/scripts/apply-upstream-lock-patch.sh:/apply-upstream-lock-patch.sh:ro" \
   --volume "$PWD/upstream-lock-patches:/upstream-lock-patches:ro" \
-  "rust:${rust_version}-bookworm" /bin/sh -eu -c '
+  "$rust_image" /bin/sh -eu -c '
   mkdir /diagnostic
   cd /diagnostic
   git init -q

@@ -153,6 +153,7 @@
           "properties": {
             "enabled": { "type": "boolean" },
             "name": { "type": "string", "minLength": 1 },
+            "allowAllNamespaces": { "type": "boolean" },
             "authSecret": {
               "type": "object",
               "additionalProperties": false,
@@ -169,7 +170,15 @@
               "maxLength": 200
             },
             "timeout": { "type": "string", "pattern": "^[0-9]+(ms|s|m)$" },
-            "conditions": { "type": "array" }
+            "conditions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "namespaceSelector": { "type": "object" }
+                }
+              }
+            }
           }
         }
       }

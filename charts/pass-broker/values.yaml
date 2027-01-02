@@ -5,7 +5,7 @@ replicaCount: 2
 image:
   repository: ghcr.io/traktuner/docker-pass-cli
   # Required unless `digest` is set. The image must contain the broker TCP
-  # listener (first release after 2.8.1-2).
+  # listener (minimum broker version: 2.8.2-2).
   tag: ""
   # Optional `sha256:...` digest. It takes precedence over `tag`.
   digest: ""
@@ -174,5 +174,6 @@ externalSecrets:
     # Audit reason sent with every read; ESO adds the ExternalSecret namespace.
     reasonPrefix: External Secrets Operator sync for namespace
     timeout: 30s
-    # Namespaces that may use the store. Empty admits all namespaces.
+    # Namespaces that may use the store. Required unless allowAllNamespaces is true.
     conditions: []
+    allowAllNamespaces: false

@@ -46,6 +46,10 @@ state="{root}/state"
 log="{root}/commands.log"
 case "$1" in
   info)
+    if [ -f "{root}/pause-probe" ]; then
+      printf 'probe waiting\n' >> "$log"
+      while [ ! -f "{root}/release-probe" ]; do sleep 0.02; done
+    fi
     test -f "$state"
     ;;
   login)
@@ -60,6 +64,7 @@ case "$1" in
     ;;
   item)
     test -f "$state"
+    if [ "$8" = "MISSING" ]; then exit 1; fi
     if [ -f "{root}/slow" ]; then sleep 1; fi
     printf 'item view %s reason=%s\n' "$3 $4 $5 $6 $7 $8" "$PROTON_PASS_AGENT_REASON" >> "$log"
     printf 'edge-secret\n'
@@ -535,6 +540,105 @@ fn liveness_check_passes_while_the_session_is_unhealthy() {
         run(&["--live"]).success(),
         "liveness must not depend on the session"
     );
+}
+
+#[test]
+fn background_authentication_retries_before_the_next_session_check() {
+    let mut fixture = Fixture::new();
+    let fail_login = fixture.root.join("login-fails");
+    fs::write(&fail_login, "").unwrap();
+    let mut command = fixture.tcp_command();
+    command
+        .env("PROTON_PASS_LOGIN_BACKOFF_SECONDS", "1")
+        .env("PROTON_PASS_SESSION_CHECK_SECONDS", "300");
+    fixture.child = Some(command.spawn().unwrap());
+    fixture.wait_until(|| fixture.log().contains("attempt failed"));
+    assert!(!fixture.healthy());
+    fs::remove_file(fail_login).unwrap();
+    fixture.wait_until(|| fixture.healthy());
+    assert_eq!(count(&fixture.log(), "login"), 1);
+}
+
+#[test]
+fn background_authentication_retries_a_failed_request_recovery() {
+    let mut fixture = Fixture::new();
+    let mut command = fixture.tcp_command();
+    command
+        .env("PROTON_PASS_LOGIN_BACKOFF_SECONDS", "1")
+        .env("PROTON_PASS_SESSION_CHECK_SECONDS", "300");
+    fixture.start(command);
+
+    let fail_login = fixture.root.join("login-fails");
+    fs::write(&fail_login, "").unwrap();
+    fs::remove_file(fixture.root.join("state")).unwrap();
+    assert_eq!(
+        fixture
+            .tcp("POST", "/v1/resolve", &Fixture::bearer(AUTH_TOKEN), REQUEST)
+            .status,
+        502
+    );
+    assert!(!fixture.healthy());
+    fs::remove_file(fail_login).unwrap();
+    fixture.wait_until(|| fixture.healthy());
+    assert_eq!(count(&fixture.log(), "attempt failed"), 1);
+    assert_eq!(count(&fixture.log(), "login"), 2);
+}
+
+#[test]
+fn tcp_resolve_times_out_an_incomplete_request_body() {
+    let mut fixture = Fixture::new();
+    fixture.start(fixture.tcp_command());
+    let mut stream = TcpStream::connect(("127.0.0.1", fixture.port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(12)))
+        .unwrap();
+    let request = format!(
+        "POST /v1/resolve HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {AUTH_TOKEN}\r\nContent-Length: {}\r\n\r\n",
+        REQUEST.len()
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 408 "), "unexpected HTTP status");
+    assert!(!fixture.log().contains("item view"));
+}
+
+#[test]
+fn missing_item_does_not_make_a_valid_session_unready() {
+    let mut fixture = Fixture::new();
+    fixture.start(fixture.tcp_command());
+    fs::write(fixture.root.join("pause-probe"), "").unwrap();
+    let socket = fixture.socket();
+    let lookup = std::thread::spawn(move || {
+        let stream = UnixStream::connect(socket).unwrap();
+        let missing = REQUEST.replace("/FIELD", "/MISSING");
+        exchange(stream, "POST", "/v1/resolve", &[], &missing).unwrap()
+    });
+    fixture.wait_until(|| fixture.log().contains("probe waiting"));
+    let healthy_during_probe = fixture.healthy();
+    fs::write(fixture.root.join("release-probe"), "").unwrap();
+    assert_eq!(lookup.join().unwrap().status, 502);
+    assert!(healthy_during_probe);
+    assert!(fixture.healthy());
+}
+
+#[test]
+fn missing_item_after_recovery_keeps_the_new_session_ready() {
+    let mut fixture = Fixture::new();
+    fixture.start(fixture.tcp_command());
+    fs::remove_file(fixture.root.join("state")).unwrap();
+
+    let missing = REQUEST.replace("/FIELD", "/MISSING");
+    let reply = fixture.tcp(
+        "POST",
+        "/v1/resolve",
+        &Fixture::bearer(AUTH_TOKEN),
+        &missing,
+    );
+    assert_eq!(reply.status, 502);
+    assert_eq!(count(&fixture.log(), "login"), 2);
+    assert!(fixture.healthy(), "the recovered session is usable");
 }
 
 fn count(log: &str, needle: &str) -> usize {

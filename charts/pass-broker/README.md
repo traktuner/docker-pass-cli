@@ -33,9 +33,10 @@ authenticated HTTP endpoint.
 
 - Kubernetes 1.30 or later (native `preStop` sleep action). Set
   `preStopSleepSeconds: 0` for older clusters.
-- A broker image with the TCP listener. Releases up to `2.8.1-2` do not have
-  it. Set `image.tag` or `image.digest`.
-- ESO 1.x with the `external-secrets.io/v1` API for the optional store.
+- Broker image `2.8.2-2` or later for the TCP listener. Set `image.tag` or
+  `image.digest`.
+- ESO with the `external-secrets.io/v1` API for the optional store. The chart
+  is validated against the ESO v3.0.0 ClusterSecretStore schema.
 
 ## Install
 
@@ -59,7 +60,7 @@ helm install pass-broker ./charts/pass-broker -n pass-broker \
 ## External Secrets Operator
 
 ESO needs the client token in a Secret with the label
-`external-secrets.io/type: webhook`. ESO v1.3.2 rejects an unlabelled Secret.
+`external-secrets.io/type: webhook`. ESO rejects an unlabelled Secret.
 
 ```bash
 kubectl -n external-secrets create secret generic pass-broker-client \
@@ -68,8 +69,9 @@ kubectl -n external-secrets label secret pass-broker-client \
   external-secrets.io/type=webhook
 ```
 
-Enable the store with `externalSecrets.clusterSecretStore.enabled=true`, or
-apply this equivalent manifest:
+Set `externalSecrets.clusterSecretStore.enabled=true` and provide namespace
+conditions in the Helm values. For example, `conditions: [{namespaces: [apps]}]`
+allows ExternalSecrets in the `apps` namespace. The equivalent manifests are:
 
 ```yaml
 apiVersion: external-secrets.io/v1
@@ -77,6 +79,8 @@ kind: ClusterSecretStore
 metadata:
   name: proton-pass
 spec:
+  conditions:
+    - namespaces: [apps]
   provider:
     webhook:
       url: "http://pass-broker.pass-broker.svc:8080/v1/resolve"
@@ -116,9 +120,10 @@ spec:
 The `trim` in the header removes a trailing newline from the Secret value;
 without it Go's HTTP client refuses to send the request. ESO fills the body
 template without URL encoding, so `proton://` references
-pass unchanged. `toJson` keeps the body valid JSON for every key. Use
-`conditions` to limit the namespaces that may use the store: every allowed
-namespace can read every item that the agent token can read.
+pass unchanged. `toJson` keeps the body valid JSON for every key. Every allowed
+namespace can read every item that the agent token can read. The chart requires
+conditions and rejects empty label selectors unless you permit all namespaces by setting
+`externalSecrets.clusterSecretStore.allowAllNamespaces=true`.
 
 ## Security notes
 
@@ -138,7 +143,8 @@ namespace can read every item that the agent token can read.
 
 - Readiness checks the Proton session through the Unix socket. It does not
   check the TCP listener: a pod with all 64 TCP connection slots in use stays
-  Ready while it rejects new connections.
+  Ready while it rejects new connections. The TCP header deadline and resolve
+  request body deadline are 10 seconds each.
 - The NetworkPolicy allows DNS only to `kube-dns` pods in `kube-system`.
   Adjust `networkPolicy.egress.dnsTo` for NodeLocal DNSCache or OpenShift.
 
@@ -146,11 +152,13 @@ These limits of Proton agent sessions are not verified:
 
 - more than 10 concurrent sessions from one agent token;
 - rate limits for login bursts, for example after a node failure;
-- session lifetime (one community report says about 2 hours) and token expiry.
+- expiry and rotation of the agent token itself.
 
+[Proton documents a two-hour lifetime for PAT and agent sessions](https://github.com/protonpass/pass-cli/blob/45a4ae3b74195a9a478b9124ec1a39214a5bd898/docs/public/docs/commands/session.md).
 The broker checks its session every `broker.sessionCheckSeconds` and logs in
-again when the session is gone. Watch the broker logs for login failures and
-`suppressed` messages after a rollout.
+again when the session is gone. After a failed login, it retries in the
+background when the backoff expires. Watch the broker logs for login failures
+and `suppressed` messages after a rollout.
 
 ## Values
 

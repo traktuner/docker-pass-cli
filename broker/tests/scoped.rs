@@ -1,6 +1,7 @@
 use std::{
-    fs,
-    os::unix::fs::{PermissionsExt, symlink},
+    fs::{self, OpenOptions},
+    io::Read,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink},
     path::PathBuf,
     process::{Command, Output},
     time::{Duration, Instant},
@@ -301,16 +302,29 @@ fn scoped_rejects_hardlinked_session_files() {
 #[test]
 fn scoped_output_limit_stops_the_cli_without_forwarding_partial_output() {
     let test = Fixture::new(
-        "echo $$ > \"$PROTON_PASS_SESSION_DIR/pid\"; exec /usr/bin/head -c 1048577 /dev/zero",
+        r#"exec 3>"$PROTON_PASS_SESSION_DIR/../../lifetime"
+/usr/bin/head -c 1048577 /dev/zero 3>&-
+exec /bin/sleep 30"#,
     );
+    // The CLI holds the only writer open while it runs. The pipe observes
+    // this specific process even if the kernel immediately reuses its PID.
+    // Keep the FIFO outside the validated session, which only admits regular files.
+    let lifetime = test.root.parent().unwrap().join("lifetime");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&lifetime)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut reader = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(lifetime)
+        .unwrap();
     let output = test.run(&["info"]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stdout.is_empty());
-    let pid: i32 = fs::read_to_string(test.session.join("pid"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(reader.read(&mut [0]).unwrap(), 0, "CLI kept the pipe open");
     test.assert_retained();
 }

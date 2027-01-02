@@ -1,10 +1,10 @@
 # syntax=docker/dockerfile:1.29
 
-ARG RUST_VERSION=1.96
+ARG RUST_BUILD_IMAGE=rust:1.101.0-trixie
 ARG PROTON_PASS_VERSION=2.8.2
 ARG PROTON_PASS_COMMIT=45a4ae3b74195a9a478b9124ec1a39214a5bd898
 
-FROM rust:${RUST_VERSION}-bookworm AS broker-builder
+FROM ${RUST_BUILD_IMAGE} AS broker-builder
 ARG TARGETPLATFORM
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -24,7 +24,7 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharin
     install -D -m 0755 target/release/proton-pass-broker \
       /out/proton-pass-broker
 
-FROM rust:${RUST_VERSION}-bookworm AS pass-cli-builder
+FROM ${RUST_BUILD_IMAGE} AS pass-cli-builder
 ARG PROTON_PASS_COMMIT
 ARG TARGETPLATFORM
 RUN apt-get update && \
@@ -47,7 +47,7 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharin
     cargo build --locked --release --package pass-cli && \
     install -D -m 0755 target/release/pass-cli /out/pass-cli
 
-FROM cgr.dev/chainguard/glibc-dynamic:latest
+FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:3371bb1e032be3728ed6c2d511e1304224e1ab491698b9fb931300801fa84e72
 ARG PROTON_PASS_VERSION
 ARG PROTON_PASS_COMMIT
 

@@ -21,7 +21,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode,
     body::{Frame, Incoming},
-    header::AUTHORIZATION,
+    header::{AUTHORIZATION, CONNECTION, HeaderValue},
     server::conn::http1,
 };
 use hyper_util::{
@@ -34,8 +34,8 @@ use tokio::{
     net::{TcpListener, UnixListener, UnixStream},
     process::Command,
     signal::unix::{SignalKind, signal},
-    sync::{Mutex, OwnedSemaphorePermit, Semaphore},
-    time::{interval, sleep, timeout},
+    sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore},
+    time::{interval, sleep, sleep_until, timeout},
 };
 use tracing::{error, info, warn};
 
@@ -54,6 +54,7 @@ const MAX_AUTH_TOKEN_BYTES: usize = 512;
 const MAX_AUTH_TOKENS: usize = 8;
 const MAX_TCP_CONNECTIONS: usize = 64;
 const TCP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Shutdown bounds. Kubernetes needs `terminationGracePeriodSeconds` above
 /// the preStop delay plus both values.
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
@@ -204,9 +205,10 @@ struct LoginBackoff {
 
 struct AuthManager {
     config: Config,
-    command_gate: Mutex<()>,
+    command_gate: Arc<Mutex<()>>,
     healthy: AtomicBool,
     login_backoff: StdMutex<LoginBackoff>,
+    backoff_changed: Notify,
 }
 
 #[derive(Debug)]
@@ -243,9 +245,10 @@ impl AuthManager {
     fn new(config: Config) -> Self {
         Self {
             config,
-            command_gate: Mutex::new(()),
+            command_gate: Arc::new(Mutex::new(())),
             healthy: AtomicBool::new(false),
             login_backoff: StdMutex::new(LoginBackoff::default()),
+            backoff_changed: Notify::new(),
         }
     }
 
@@ -268,7 +271,11 @@ impl AuthManager {
     }
 
     fn record_recovery_success(&self) {
-        *self.lock_backoff() = LoginBackoff::default();
+        let mut backoff = self.lock_backoff();
+        if backoff.retry_at.is_some() {
+            *backoff = LoginBackoff::default();
+            self.backoff_changed.notify_one();
+        }
     }
 
     /// Exponential backoff, shortened by up to 20% jitter, so that replicas
@@ -291,6 +298,7 @@ impl AuthManager {
             .map_or(0, |elapsed| u64::from(elapsed.subsec_nanos()) % 200);
         let delay = base - base.mul_f64(jitter_permille as f64 / 1000.0);
         backoff.retry_at = Some(Instant::now() + delay);
+        self.backoff_changed.notify_one();
     }
 
     fn is_healthy(&self) -> bool {
@@ -300,6 +308,27 @@ impl AuthManager {
     async fn ensure_authenticated(&self) -> Result<()> {
         let _guard = self.command_gate.lock().await;
         self.ensure_authenticated_locked().await
+    }
+
+    async fn check_session_periodically(&self) {
+        let mut ticker = interval(self.config.session_check_interval);
+        loop {
+            let retry_at = self.lock_backoff().retry_at;
+            tokio::select! {
+                _ = self.backoff_changed.notified() => continue,
+                _ = async {
+                    if let Some(retry_at) = retry_at {
+                        sleep_until(retry_at.into()).await;
+                    } else {
+                        ticker.tick().await;
+                    }
+                } => {}
+            }
+            if let Err(error) = self.ensure_authenticated().await {
+                warn!(error = %error, "Proton Pass session check failed");
+            }
+            ticker.reset();
+        }
     }
 
     async fn ensure_authenticated_locked(&self) -> Result<()> {
@@ -417,11 +446,8 @@ impl AuthManager {
         }
     }
 
-    async fn resolve(&self, reference: &str, reason: &str) -> Result<String> {
-        validate_reference(reference)?;
-        validate_reason(reason)?;
-
-        let _guard = self.command_gate.lock().await;
+    /// Resolve under the command gate, which the request acquires before detaching.
+    async fn resolve_with_session(&self, reference: &str, reason: &str) -> Result<String> {
         if !self.is_healthy() {
             self.ensure_authenticated_locked().await?;
         }
@@ -432,7 +458,6 @@ impl AuthManager {
                 Ok(secret)
             }
             Err(first_error) => {
-                self.healthy.store(false, Ordering::Relaxed);
                 warn!("Secret lookup failed; validating the Proton Pass session");
 
                 if self
@@ -440,19 +465,24 @@ impl AuthManager {
                     .await
                     .is_ok()
                 {
-                    self.healthy.store(true, Ordering::Relaxed);
                     return Err(first_error);
                 }
 
+                self.healthy.store(false, Ordering::Relaxed);
                 if self.ensure_authenticated_locked().await.is_err() {
                     return Err(first_error.context("Session recovery failed"));
                 }
 
-                self.resolve_locked(reference, reason)
-                    .await
-                    .inspect_err(|_| {
-                        self.healthy.store(false, Ordering::Relaxed);
-                    })
+                let retry = self.resolve_locked(reference, reason).await;
+                if retry.is_err()
+                    && self
+                        .run_pass_cli(SESSION_PROBE_ARGUMENTS, HashMap::new())
+                        .await
+                        .is_err()
+                {
+                    self.healthy.store(false, Ordering::Relaxed);
+                }
+                retry
             }
         }
     }
@@ -662,19 +692,8 @@ async fn serve(config: Config) -> Result<()> {
     // while a slow or failing login runs.
     let manager = Arc::new(AuthManager::new(config.clone()));
     let periodic_manager = Arc::clone(&manager);
-    let check_interval = config.session_check_interval;
-    tokio::spawn(async move {
-        if let Err(error) = periodic_manager.ensure_authenticated().await {
-            warn!(error = %error, "Initial Proton Pass authentication failed");
-        }
-        let mut ticker = interval(check_interval);
-        ticker.tick().await;
-        loop {
-            ticker.tick().await;
-            if let Err(error) = periodic_manager.ensure_authenticated().await {
-                warn!(error = %error, "Periodic Proton Pass session check failed");
-            }
-        }
+    let session_checks = tokio::spawn(async move {
+        periodic_manager.check_session_periodically().await;
     });
 
     info!(socket = %config.socket.display(), "Proton Pass broker is listening");
@@ -742,6 +761,8 @@ async fn serve(config: Config) -> Result<()> {
         {
             warn!("Open broker connections did not finish before the shutdown deadline");
         }
+        session_checks.abort();
+        let _ = session_checks.await;
         if config.logout_on_shutdown {
             manager.logout().await;
         }
@@ -850,7 +871,7 @@ async fn handle_request(
         return Ok(denied);
     }
 
-    let response = match (request.method(), request.uri().path()) {
+    let mut response = match (request.method(), request.uri().path()) {
         (&Method::GET, "/livez") => {
             json_response(StatusCode::OK, serde_json::json!({"status": "alive"}))
         }
@@ -904,33 +925,47 @@ async fn handle_request(
         ),
     };
 
+    if response.status() == StatusCode::REQUEST_TIMEOUT {
+        response
+            .headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("close"));
+    }
     Ok(response)
 }
 
-/// Run the lookup on its own task. hyper drops the request future when the
-/// client disconnects; a lookup that started a session recovery must still
-/// finish it, so that a failed login reaches the backoff instead of being
-/// killed and retried by the next request.
+/// Wait for the command gate on the request task so abandoned requests leave
+/// the queue. Once the gate is held, detach the lookup so an in-flight recovery
+/// still finishes and records its backoff if the client disconnects.
 async fn resolve_detached(manager: Arc<AuthManager>, payload: ResolveRequest) -> Result<String> {
-    tokio::spawn(async move { manager.resolve(&payload.reference, &payload.reason).await })
-        .await
-        .context("Secret lookup task failed")?
+    validate_reference(&payload.reference)?;
+    validate_reason(&payload.reason)?;
+    let guard = Arc::clone(&manager.command_gate).lock_owned().await;
+    tokio::spawn(async move {
+        let _guard = guard;
+        manager
+            .resolve_with_session(&payload.reference, &payload.reason)
+            .await
+    })
+    .await
+    .context("Secret lookup task failed")?
 }
 
 async fn read_limited_body(mut body: Incoming) -> std::result::Result<Vec<u8>, StatusCode> {
-    let mut collected = Vec::new();
-
-    while let Some(frame) = body.frame().await {
-        let frame: Frame<Bytes> = frame.map_err(|_| StatusCode::BAD_REQUEST)?;
-        if let Ok(data) = frame.into_data() {
-            if collected.len() + data.len() > MAX_REQUEST_BYTES {
-                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    timeout(REQUEST_BODY_READ_TIMEOUT, async {
+        let mut collected = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let frame: Frame<Bytes> = frame.map_err(|_| StatusCode::BAD_REQUEST)?;
+            if let Ok(data) = frame.into_data() {
+                if collected.len() + data.len() > MAX_REQUEST_BYTES {
+                    return Err(StatusCode::PAYLOAD_TOO_LARGE);
+                }
+                collected.extend_from_slice(&data);
             }
-            collected.extend_from_slice(&data);
         }
-    }
-
-    Ok(collected)
+        Ok(collected)
+    })
+    .await
+    .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
 }
 
 fn json_response(status: StatusCode, value: serde_json::Value) -> Response<ResponseBody> {
@@ -975,10 +1010,8 @@ struct ParsedReference<'a> {
 fn split_reference(reference: &str) -> Option<ParsedReference<'_>> {
     let (scheme, remainder) = if let Some(rest) = reference.strip_prefix("pass://") {
         (ReferenceScheme::Id, rest)
-    } else if let Some(rest) = reference.strip_prefix("proton://") {
-        (ReferenceScheme::Name, rest)
     } else {
-        return None;
+        (ReferenceScheme::Name, reference.strip_prefix("proton://")?)
     };
 
     let mut components = remainder.splitn(3, '/');
@@ -1268,19 +1301,64 @@ mod tests {
         let manager = Arc::new(AuthManager::new(test.config()));
         manager.ensure_authenticated().await.unwrap();
 
-        let secret = manager
-            .resolve(
-                "pass://share_123/item_456/password",
-                "Semaphore deploy karakeep",
-            )
-            .await
-            .unwrap();
+        let secret = resolve_detached(
+            manager,
+            ResolveRequest {
+                reference: "pass://share_123/item_456/password".into(),
+                reason: "Semaphore deploy karakeep".into(),
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(secret, "super-secret");
 
         let log = fs::read_to_string(&test.log_path).unwrap();
         assert!(log.contains("item view pass://share_123/item_456/password"));
         assert!(log.contains("reason=Semaphore deploy karakeep"));
         assert!(!log.contains("super-secret"));
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_does_not_run_a_queued_lookup() {
+        use std::{
+            future::{Future, poll_fn},
+            task::Poll,
+        };
+
+        let test = BrokerTest::new();
+        let manager = Arc::new(AuthManager::new(test.config()));
+        manager.ensure_authenticated().await.unwrap();
+
+        let gate = manager.command_gate.lock().await;
+        let mut queued = Box::pin(resolve_detached(
+            Arc::clone(&manager),
+            ResolveRequest {
+                reference: "pass://share_123/item_456/password".into(),
+                reason: "cancelled lookup".into(),
+            },
+        ));
+        poll_fn(|context| {
+            assert!(queued.as_mut().poll(context).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        // Let any detached task queue behind the gate before dropping the request.
+        tokio::task::yield_now().await;
+        drop(queued);
+        drop(gate);
+
+        resolve_detached(
+            manager,
+            ResolveRequest {
+                reference: "pass://share_123/item_456/password".into(),
+                reason: "active lookup".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let log = fs::read_to_string(&test.log_path).unwrap();
+        assert!(log.contains("reason=active lookup"));
+        assert!(!log.contains("reason=cancelled lookup"));
     }
 
     #[tokio::test]

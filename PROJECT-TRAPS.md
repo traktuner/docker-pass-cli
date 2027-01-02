@@ -69,21 +69,27 @@
   execute and other access stay rejected (`broker/src/main.rs`
   `check_private_file`, `charts/pass-broker/templates/deployment.yaml`).
 - CONSTRAINT: Label every Secret that an ESO webhook store references with
-  `external-secrets.io/type: webhook`. ESO v1.3.2 hard-codes
+  `external-secrets.io/type: webhook`. ESO v3.0.0 hard-codes
   `EnforceLabels = true` in the webhook provider, so an unlabelled bearer-token
   Secret fails every sync before any request reaches the broker
   (`providers/v1/webhook/webhook.go` in ESO, `charts/pass-broker/README.md`).
 - CONSTRAINT: Keep `| trim` on the token in the ESO webhook `Authorization`
   header template. `kubectl create secret --from-file` keeps a trailing
-  newline, ESO v1.3.2 copies the Secret value into the header unchanged, and
+  newline, ESO copies the Secret value into the header unchanged, and
   Go's `net/http` then refuses to send the request (`invalid header field
   value`), so no request reaches the broker. The broker trims its own token
   file, which hides the fault in broker-side tests
   (`charts/pass-broker/templates/clustersecretstore.yaml`).
-- CONSTRAINT: Keep `/v1/resolve` on a detached task (`resolve_detached`).
+- CONSTRAINT: Acquire the command gate before detaching `/v1/resolve`. A
+  disconnected request then leaves the queue without running its lookup.
   hyper drops the request future when the client disconnects; a lookup that
   started a session recovery then kills its `pass-cli login` child and never
   records the failure, so every client retry (ESO `timeout`) starts a new
   login and the backoff never engages. Regression test:
   `client_disconnect_does_not_cancel_session_recovery_or_its_backoff`
+  (`broker/src/main.rs`, `broker/tests/network.rs`).
+- CONSTRAINT: Wake the background session check when a request records a
+  failed login. Kubernetes sends no Service traffic to unready pods, so
+  relying on a new request or the regular session check can leave all
+  replicas unready long after the login backoff expires
   (`broker/src/main.rs`, `broker/tests/network.rs`).
