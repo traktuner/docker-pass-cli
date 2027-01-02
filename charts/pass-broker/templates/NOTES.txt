@@ -1,0 +1,10 @@
+Proton Pass broker: {{ include "pass-broker.url" . }}/v1/resolve
+
+Every request needs `Authorization: Bearer <token>` with a token from
+Secret {{ .Values.auth.existingSecret }}/{{ .Values.auth.key }}.
+{{- if .Values.networkPolicy.enabled }}
+NetworkPolicy {{ include "pass-broker.fullname" . }} admits only the configured `networkPolicy.ingressFrom` peers.
+{{- end }}
+
+Check the replicas:
+  kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }} -o wide

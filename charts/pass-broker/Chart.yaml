@@ -1,0 +1,18 @@
+apiVersion: v2
+name: pass-broker
+description: Proton Pass broker with an authenticated in-cluster HTTP endpoint for External Secrets Operator
+type: application
+# Chart version. It is independent of the broker image version.
+version: 0.1.0
+# The chart needs a broker image with the TCP listener
+# (PROTON_PASS_LISTEN_ADDR) and `healthcheck --live`. Set `image.tag` or
+# `image.digest`; see README.md.
+kubeVersion: ">=1.30.0-0"
+home: https://github.com/traktuner/docker-pass-cli
+sources:
+  - https://github.com/traktuner/docker-pass-cli
+  - https://github.com/protonpass/pass-cli
+keywords:
+  - proton-pass
+  - external-secrets
+  - secrets

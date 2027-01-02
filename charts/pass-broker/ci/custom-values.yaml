@@ -1,0 +1,49 @@
+# Non-default settings for template and schema checks.
+replicaCount: 3
+image:
+  digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+fullnameOverride: proton-pass
+agentToken:
+  existingSecret: agent
+  key: pass-token
+auth:
+  existingSecret: client-auth
+  key: tokens
+broker:
+  port: 9443
+  listenHost: "::"
+  loginBackoffSeconds: 10
+  logoutOnShutdown: false
+  extraEnv:
+    - name: HTTPS_PROXY
+      value: http://proxy.example:3128
+serviceAccount:
+  create: false
+  name: existing
+podAnnotations:
+  example.com/annotation: "yes"
+service:
+  port: 80
+preStopSleepSeconds: 0
+terminationGracePeriodSeconds: 31
+replicaSpread:
+  nodeSpread: ScheduleAnyway
+  podAntiAffinity: required
+podDisruptionBudget:
+  maxUnavailable: 34%
+networkPolicy:
+  ingressFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: apps
+  egress:
+    enabled: false
+externalSecrets:
+  clusterSecretStore:
+    enabled: true
+    authSecret:
+      name: broker-client
+      namespace: eso
+      key: bearer-token
+    conditions:
+      - namespaces: [apps]

@@ -1,11 +1,25 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["config:recommended"],
+  "extends": ["github>traktuner/actions//renovate/default"],
   "lockFileMaintenance": {
     "enabled": true,
     "schedule": ["before 5am on the first day of the month"]
   },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.github/workflows/container\\.yml$/", "/^scripts/test-helm-chart\\.sh$/"],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>github-releases) depName=(?<depName>[^\\s]+)[ \\t]*\\r?\\n[ \\t]*(?:version: |KUBECONFORM_VERSION: |eso_version=)(?<currentValue>v[0-9]+\\.[0-9]+\\.[0-9]+)"
+      ]
+    }
+  ],
   "packageRules": [
+    {
+      "matchManagers": ["dockerfile"],
+      "matchPackageNames": ["cgr.dev/chainguard/glibc-dynamic"],
+      "pinDigests": true
+    },
     {
       "matchManagers": ["cargo"],
       "matchUpdateTypes": ["minor", "patch"],
